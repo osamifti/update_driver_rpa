@@ -90,6 +90,217 @@ def log_with_thread(message: str, level: str = "INFO", step: Optional[str] = Non
     
     print(f"[Thread-{thread_id:03d} | {thread_name}] {emoji} {step_prefix}{message}")
 
+def safe_element_operation(driver, locator, operation, max_retries=3, wait_time=2, by=By.CSS_SELECTOR):
+    """
+    Safely perform operations on elements with automatic stale element reference handling.
+    
+    This function automatically handles stale element references by re-finding elements
+    when they become stale. It retries the operation up to max_retries times.
+    
+    Args:
+        driver: WebDriver instance
+        locator: Element locator (CSS selector, XPath, ID, etc.)
+        operation: Callable function that takes a WebElement and performs an operation
+                   Should return the result of the operation
+        max_retries: Maximum number of retry attempts (default: 3)
+        wait_time: Time to wait between retries in seconds (default: 2)
+        by: Locator strategy (default: By.CSS_SELECTOR)
+    
+    Returns:
+        Result of the operation function
+    
+    Raises:
+        StaleElementReferenceException: If element remains stale after max retries
+        NoSuchElementException: If element cannot be found
+        TimeoutException: If element is not found within wait time
+    """
+    retry_count = 0
+    last_exception = None
+    
+    while retry_count < max_retries:
+        try:
+            # Re-find the element on each attempt to avoid stale references
+            element = WebDriverWait(driver, wait_time).until(
+                EC.presence_of_element_located((by, locator))
+            )
+            
+            # Perform the operation
+            result = operation(element)
+            
+            # Success - return the result
+            return result
+            
+        except StaleElementReferenceException as e:
+            retry_count += 1
+            last_exception = e
+            log_with_thread(
+                f"Stale element reference detected (attempt {retry_count}/{max_retries}) for locator '{locator}'. Retrying...",
+                "WARNING"
+            )
+            if retry_count < max_retries:
+                time.sleep(wait_time)
+            else:
+                log_with_thread(
+                    f"Max retries reached for stale element '{locator}'",
+                    "ERROR"
+                )
+                raise
+        
+        except (NoSuchElementException, TimeoutException) as e:
+            # Element not found - this is a different issue, re-raise immediately
+            last_exception = e
+            raise
+        
+        except Exception as e:
+            # Other exceptions - check if it's a stale element wrapped in another exception
+            if "stale" in str(e).lower() or "not found" in str(e).lower():
+                retry_count += 1
+                last_exception = e
+                log_with_thread(
+                    f"Possible stale element issue (attempt {retry_count}/{max_retries}) for locator '{locator}'. Retrying...",
+                    "WARNING"
+                )
+                if retry_count < max_retries:
+                    time.sleep(wait_time)
+                else:
+                    raise
+            else:
+                # Different exception - re-raise immediately
+                raise
+    
+    # If we get here, all retries failed
+    if last_exception:
+        raise last_exception
+    else:
+        raise StaleElementReferenceException(f"Element '{locator}' became stale after {max_retries} retries")
+
+def safe_get_element(driver, locator, by=By.CSS_SELECTOR, wait_time=10):
+    """
+    Safely get an element with automatic stale element reference handling.
+    
+    Args:
+        driver: WebDriver instance
+        locator: Element locator
+        by: Locator strategy (default: By.CSS_SELECTOR)
+        wait_time: Maximum time to wait for element in seconds (default: 10)
+    
+    Returns:
+        WebElement instance
+    """
+    return safe_element_operation(
+        driver=driver,
+        locator=locator,
+        operation=lambda element: element,
+        max_retries=3,
+        wait_time=wait_time,
+        by=by
+    )
+
+def safe_click_element(driver, locator, by=By.CSS_SELECTOR, use_js=True, wait_time=10):
+    """
+    Safely click an element with automatic stale element reference handling.
+    
+    Args:
+        driver: WebDriver instance
+        locator: Element locator
+        by: Locator strategy (default: By.CSS_SELECTOR)
+        use_js: Whether to use JavaScript click (more reliable, default: True)
+        wait_time: Maximum time to wait for element in seconds (default: 10)
+    """
+    def click_operation(element):
+        if use_js:
+            driver.execute_script("arguments[0].click();", element)
+        else:
+            element.click()
+        return True
+    
+    return safe_element_operation(
+        driver=driver,
+        locator=locator,
+        operation=click_operation,
+        max_retries=3,
+        wait_time=wait_time,
+        by=by
+    )
+
+def safe_get_attribute(driver, locator, attribute, by=By.CSS_SELECTOR, wait_time=10):
+    """
+    Safely get an element attribute with automatic stale element reference handling.
+    
+    Args:
+        driver: WebDriver instance
+        locator: Element locator
+        attribute: Attribute name to retrieve
+        by: Locator strategy (default: By.CSS_SELECTOR)
+        wait_time: Maximum time to wait for element in seconds (default: 10)
+    
+    Returns:
+        Attribute value or None
+    """
+    def get_attr_operation(element):
+        return element.get_attribute(attribute)
+    
+    return safe_element_operation(
+        driver=driver,
+        locator=locator,
+        operation=get_attr_operation,
+        max_retries=3,
+        wait_time=wait_time,
+        by=by
+    )
+
+def safe_get_text(driver, locator, by=By.CSS_SELECTOR, wait_time=10):
+    """
+    Safely get element text with automatic stale element reference handling.
+    
+    Args:
+        driver: WebDriver instance
+        locator: Element locator
+        by: Locator strategy (default: By.CSS_SELECTOR)
+        wait_time: Maximum time to wait for element in seconds (default: 10)
+    
+    Returns:
+        Element text
+    """
+    def get_text_operation(element):
+        return element.text
+    
+    return safe_element_operation(
+        driver=driver,
+        locator=locator,
+        operation=get_text_operation,
+        max_retries=3,
+        wait_time=wait_time,
+        by=by
+    )
+
+def safe_send_keys(driver, locator, keys, by=By.CSS_SELECTOR, clear_first=True, wait_time=10):
+    """
+    Safely send keys to an element with automatic stale element reference handling.
+    
+    Args:
+        driver: WebDriver instance
+        locator: Element locator
+        keys: Keys to send
+        by: Locator strategy (default: By.CSS_SELECTOR)
+        clear_first: Whether to clear the field first (default: True)
+        wait_time: Maximum time to wait for element in seconds (default: 10)
+    """
+    def send_keys_operation(element):
+        if clear_first:
+            element.clear()
+        element.send_keys(keys)
+        return True
+    
+    return safe_element_operation(
+        driver=driver,
+        locator=locator,
+        operation=send_keys_operation,
+        max_retries=3,
+        wait_time=wait_time,
+        by=by
+    )
+
 # Legacy OTP storage (kept for backward compatibility, but will use queue system)
 otp_storage = {"otp": None, "timestamp": None}
 
@@ -2012,22 +2223,48 @@ async def _shared_automation_logic(request: PolicyRequest, thread_id: int):
             print(f"Date to enter (vehicle): {date_to_enter}")
         
         try:
-            date_input_field = extended_wait.until(
-                EC.presence_of_element_located((By.CSS_SELECTOR, "input[data-pgr-id='txtChangeEffectiveDate']"))
+            # Use safe element operation to handle stale references
+            date_input_field = safe_get_element(
+                driver, 
+                "input[data-pgr-id='txtChangeEffectiveDate']",
+                by=By.CSS_SELECTOR,
+                wait_time=15
             )
             print("Found effective date input field")
             
             driver.execute_script("arguments[0].scrollIntoView(true);", date_input_field)
             time.sleep(1)
             
+            # Re-find element before each operation to avoid stale references
+            date_input_field = safe_get_element(
+                driver, 
+                "input[data-pgr-id='txtChangeEffectiveDate']",
+                by=By.CSS_SELECTOR,
+                wait_time=5
+            )
             date_input_field.click()
             time.sleep(0.2)
+            
+            # Re-find element before sending keys
+            date_input_field = safe_get_element(
+                driver, 
+                "input[data-pgr-id='txtChangeEffectiveDate']",
+                by=By.CSS_SELECTOR,
+                wait_time=5
+            )
             date_input_field.send_keys(Keys.CONTROL, "a")
             date_input_field.send_keys(Keys.BACKSPACE)
             date_input_field.send_keys(Keys.COMMAND, "a")
             date_input_field.send_keys(Keys.BACKSPACE)
             time.sleep(0.2)
             
+            # Re-find element before sending the date
+            date_input_field = safe_get_element(
+                driver, 
+                "input[data-pgr-id='txtChangeEffectiveDate']",
+                by=By.CSS_SELECTOR,
+                wait_time=5
+            )
             date_input_field.send_keys(date_to_enter)
             date_input_field.send_keys(Keys.TAB)
             if "driver" in action_type_lower:
@@ -2035,11 +2272,34 @@ async def _shared_automation_logic(request: PolicyRequest, thread_id: int):
             else:
                 print(f"Entered date for vehicle action: {date_to_enter}")
             
+            # Re-find element before dispatching events
+            date_input_field = safe_get_element(
+                driver, 
+                "input[data-pgr-id='txtChangeEffectiveDate']",
+                by=By.CSS_SELECTOR,
+                wait_time=5
+            )
             driver.execute_script("arguments[0].dispatchEvent(new Event('input', { bubbles: true }));", date_input_field)
             driver.execute_script("arguments[0].dispatchEvent(new Event('change', { bubbles: true }));", date_input_field)
             
-            entered_value = (date_input_field.get_attribute("value") or "").strip()
+            # Re-find element before getting attribute
+            entered_value = safe_get_attribute(
+                driver,
+                "input[data-pgr-id='txtChangeEffectiveDate']",
+                "value",
+                by=By.CSS_SELECTOR,
+                wait_time=5
+            )
+            entered_value = (entered_value or "").strip()
+            
             if entered_value != date_to_enter:
+                # Re-find element before JavaScript manipulation
+                date_input_field = safe_get_element(
+                    driver, 
+                    "input[data-pgr-id='txtChangeEffectiveDate']",
+                    by=By.CSS_SELECTOR,
+                    wait_time=5
+                )
                 driver.execute_script("""
                     const input = arguments[0];
                     const value = arguments[1];
@@ -2049,7 +2309,16 @@ async def _shared_automation_logic(request: PolicyRequest, thread_id: int):
                     input.dispatchEvent(new Event('change', { bubbles: true }));
                     input.dispatchEvent(new Event('blur', { bubbles: true }));
                 """, date_input_field, date_to_enter)
-                entered_value = (date_input_field.get_attribute("value") or "").strip()
+                
+                # Re-find element before final verification
+                entered_value = safe_get_attribute(
+                    driver,
+                    "input[data-pgr-id='txtChangeEffectiveDate']",
+                    "value",
+                    by=By.CSS_SELECTOR,
+                    wait_time=5
+                )
+                entered_value = (entered_value or "").strip()
             
             print(f"Date field value after entry: {entered_value}")
             
@@ -2084,14 +2353,25 @@ async def _shared_automation_logic(request: PolicyRequest, thread_id: int):
         print("Looking for requester type dropdown...")
         
         try:
-            requester_dropdown = extended_wait.until(
-                EC.presence_of_element_located((By.CSS_SELECTOR, "select[data-pgr-id='ddlTranRequesterTypeCode']"))
+            # Use safe element operation to handle stale references
+            requester_dropdown = safe_get_element(
+                driver,
+                "select[data-pgr-id='ddlTranRequesterTypeCode']",
+                by=By.CSS_SELECTOR,
+                wait_time=15
             )
             print("Found requester type dropdown")
             
             driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", requester_dropdown)
             time.sleep(1)
             
+            # Re-find element before clicking
+            requester_dropdown = safe_get_element(
+                driver,
+                "select[data-pgr-id='ddlTranRequesterTypeCode']",
+                by=By.CSS_SELECTOR,
+                wait_time=5
+            )
             driver.execute_script("arguments[0].focus();", requester_dropdown)
             driver.execute_script("arguments[0].click();", requester_dropdown)
             time.sleep(1)
@@ -2100,10 +2380,29 @@ async def _shared_automation_logic(request: PolicyRequest, thread_id: int):
             requested_option = (payload_data.get("requester_type_value") or "").strip().lower()
             
             try:
+                # Re-find element before creating Select object
+                requester_dropdown = safe_get_element(
+                    driver,
+                    "select[data-pgr-id='ddlTranRequesterTypeCode']",
+                    by=By.CSS_SELECTOR,
+                    wait_time=5
+                )
                 requester_select = Select(requester_dropdown)
                 for option in requester_select.options:
-                    option_value = (option.get_attribute("value") or "").strip()
-                    option_text = (option.text or "").strip()
+                    try:
+                        option_value = (option.get_attribute("value") or "").strip()
+                        option_text = (option.text or "").strip()
+                    except StaleElementReferenceException:
+                        # Re-find dropdown and options if they become stale
+                        requester_dropdown = safe_get_element(
+                            driver,
+                            "select[data-pgr-id='ddlTranRequesterTypeCode']",
+                            by=By.CSS_SELECTOR,
+                            wait_time=5
+                        )
+                        requester_select = Select(requester_dropdown)
+                        continue
+                    
                     if not option_value and not option_text:
                         continue
                     
@@ -2123,6 +2422,13 @@ async def _shared_automation_logic(request: PolicyRequest, thread_id: int):
                     detail="No selectable options found in requester dropdown"
                 )
             
+            # Re-find element before setting value
+            requester_dropdown = safe_get_element(
+                driver,
+                "select[data-pgr-id='ddlTranRequesterTypeCode']",
+                by=By.CSS_SELECTOR,
+                wait_time=5
+            )
             driver.execute_script("""
                 var select = arguments[0];
                 select.value = arguments[1];
@@ -2131,8 +2437,24 @@ async def _shared_automation_logic(request: PolicyRequest, thread_id: int):
                 select.dispatchEvent(new Event('blur', { bubbles: true }));
             """, requester_dropdown, selectable_value)
             
-            current_value = (requester_dropdown.get_attribute("value") or "").strip()
+            # Re-find element before getting attribute
+            current_value = safe_get_attribute(
+                driver,
+                "select[data-pgr-id='ddlTranRequesterTypeCode']",
+                "value",
+                by=By.CSS_SELECTOR,
+                wait_time=5
+            )
+            current_value = (current_value or "").strip()
+            
             if not current_value and selectable_value:
+                # Re-find element before JavaScript manipulation
+                requester_dropdown = safe_get_element(
+                    driver,
+                    "select[data-pgr-id='ddlTranRequesterTypeCode']",
+                    by=By.CSS_SELECTOR,
+                    wait_time=5
+                )
                 driver.execute_script("""
                     var select = arguments[0];
                     var targetText = arguments[1];
@@ -2148,13 +2470,36 @@ async def _shared_automation_logic(request: PolicyRequest, thread_id: int):
                         }
                     }
                 """, requester_dropdown, selectable_value)
-                current_value = (requester_dropdown.get_attribute("value") or "").strip()
+                
+                # Re-find element before getting attribute again
+                current_value = safe_get_attribute(
+                    driver,
+                    "select[data-pgr-id='ddlTranRequesterTypeCode']",
+                    "value",
+                    by=By.CSS_SELECTOR,
+                    wait_time=5
+                )
+                current_value = (current_value or "").strip()
             
             print(f"Selected requester option -> raw value: '{current_value}', target: '{selectable_value}'")
             
-            selected_value = requester_dropdown.get_attribute('value')
+            # Re-find element before final verification
+            selected_value = safe_get_attribute(
+                driver,
+                "select[data-pgr-id='ddlTranRequesterTypeCode']",
+                "value",
+                by=By.CSS_SELECTOR,
+                wait_time=5
+            )
             print(f"Verified selected value: {selected_value}")
             
+            # Re-find element before JavaScript execution
+            requester_dropdown = safe_get_element(
+                driver,
+                "select[data-pgr-id='ddlTranRequesterTypeCode']",
+                by=By.CSS_SELECTOR,
+                wait_time=5
+            )
             selected_text = driver.execute_script("""
                 const select = arguments[0];
                 const opt = select.options[select.selectedIndex];
@@ -7552,7 +7897,18 @@ async def _shared_automation_logic(request: PolicyRequest, thread_id: int):
         )
         
     except Exception as e:
-        log_with_thread(f"An error occurred: {str(e)}", "ERROR")
+
+        # Handle stale element reference exceptions with more specific error messages
+        if isinstance(e, StaleElementReferenceException):
+            log_with_thread(f"Stale element reference error: {str(e)}", "ERROR")
+            error_detail = f"Stale element reference: The page element became unavailable during automation. This can happen when the page updates dynamically. Please try again."
+        elif "stale" in str(e).lower() or "stale element" in str(e).lower():
+            log_with_thread(f"Stale element error (wrapped): {str(e)}", "ERROR")
+            error_detail = f"Stale element reference: The page element became unavailable during automation. This can happen when the page updates dynamically. Please try again."
+        else:
+            log_with_thread(f"An error occurred: {str(e)}", "ERROR")
+            error_detail = f"An error occurred: {str(e)}"
+        
         if driver:
             try:
                 driver.quit()
@@ -7564,7 +7920,7 @@ async def _shared_automation_logic(request: PolicyRequest, thread_id: int):
                 del session_manager["sessions"][thread_id]
         raise HTTPException(
             status_code=500,
-            detail=f"An error occurred: {str(e)}"
+            detail=error_detail
         )
     finally:
         # Ensure session is cleaned up even if we return normally
