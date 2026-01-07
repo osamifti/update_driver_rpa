@@ -454,12 +454,17 @@ def scrape_payment_table(driver: webdriver.Chrome) -> List[Dict[str, str]]:
     schedule: List[Dict[str, str]] = []
 
     try:
-        table_element = driver.find_element(By.CSS_SELECTOR, "table[data-pgr-id='tblPaymentSchedule']")
-    except NoSuchElementException:
+        # Use shorter timeout for faster failure if table not present
+        table_element = WebDriverWait(driver, 3).until(
+            EC.presence_of_element_located((By.CSS_SELECTOR, "table[data-pgr-id='tblPaymentSchedule']"))
+        )
+    except (NoSuchElementException, TimeoutException):
         # The modal occasionally renders without the table when Progressive is still loading content.
         return schedule
 
-    for row in table_element.find_elements(By.CSS_SELECTOR, "tbody tr"):
+    # Optimize: Get all rows at once instead of iterating with multiple queries
+    rows = table_element.find_elements(By.CSS_SELECTOR, "tbody tr")
+    for row in rows:
         cells = row.find_elements(By.TAG_NAME, "td")
         if len(cells) < 4:
             # Skip rows that do not expose the expected four-column structure.
@@ -552,7 +557,7 @@ def click_save_for_later_option(driver: webdriver.Chrome) -> bool:
     Returns:
         bool: True when the option is successfully toggled, otherwise False.
     """
-    wait = WebDriverWait(driver, 10)
+    wait = WebDriverWait(driver, 5)  # Reduced from 10s to 5s
     clicked = False
     
     # Strategy 1: Try finding by pui-input-label with specific data-pgr-id, then find the radio button
@@ -561,7 +566,7 @@ def click_save_for_later_option(driver: webdriver.Chrome) -> bool:
             EC.presence_of_element_located((By.CSS_SELECTOR, "pui-input-label[data-pgr-id='lblReviewBeforeContinueOptSave for later']"))
         )
         driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", pui_label)
-        time.sleep(0.5)
+        time.sleep(0.2)  # Reduced from 0.5s to 0.2s
         
         # Find the radio button in the ancestor label
         radio_input = wait.until(
@@ -584,7 +589,7 @@ def click_save_for_later_option(driver: webdriver.Chrome) -> bool:
             EC.presence_of_element_located((By.CSS_SELECTOR, "pui-input-label[data-pgr-id='lblQuoteBeforeContinueOptionSave this update for later']"))
         )
         driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", pui_label)
-        time.sleep(0.5)
+        time.sleep(0.2)  # Reduced from 0.5s to 0.2s
         
         # Find the radio button in the ancestor label
         radio_input = wait.until(
@@ -1685,8 +1690,8 @@ async def _shared_automation_logic(request: PolicyRequest, thread_id: int):
         # -------------------------------------------------------------------------
         log_with_thread("Selecting policy search option and entering policy number...", "STEP", "STEP 4")
         
-        # Increase wait time for elements
-        extended_wait = WebDriverWait(driver, 30)
+        # Optimized wait time for elements (reduced from 30 to 15 seconds for faster execution)
+        extended_wait = WebDriverWait(driver, 15)
         
         # Wait for the policy search radio button to be available and click it
         log_with_thread("Waiting for policy search radio button...", "INFO", "STEP 4")
@@ -3504,16 +3509,16 @@ async def _shared_automation_logic(request: PolicyRequest, thread_id: int):
         # STEP 20: Scrape final review data (driver action summary, premiums, policy details)
         # -------------------------------------------------------------------------
         
-        print("Scraping final review data after continue...")
+        log_with_thread("Scraping final review data after continue...", "STEP", "STEP 20")
         
         final_review_data: Dict[str, Any] = {}
         
         try:
-            time.sleep(3)
+            time.sleep(1)  # Reduced from 3s to 1s for faster execution
             
             driver_action_text = "Not found"
             try:
-                driver_action_element = extended_wait.until(
+                driver_action_element = WebDriverWait(driver, 5).until(  # Reduced from extended_wait (15s) to 5s
                     EC.presence_of_element_located((By.CSS_SELECTOR, "#transaction-messaging ps-markdown"))
                 )
                 driver_action_text = driver_action_element.text.strip()
@@ -3534,23 +3539,23 @@ async def _shared_automation_logic(request: PolicyRequest, thread_id: int):
             
             new_policy_premium = "Not found"
             try:
-                new_premium_element = extended_wait.until(
+                new_premium_element = WebDriverWait(driver, 5).until(  # Reduced from extended_wait (15s) to 5s
                     EC.presence_of_element_located((By.CSS_SELECTOR, "li[data-pgr-id='txtNewPremium'] span.review-item-embed"))
                 )
                 new_policy_premium = new_premium_element.text.strip()
-                print(f"New policy premium: {new_policy_premium}")
+                log_with_thread(f"New policy premium: {new_policy_premium}", "SUCCESS", "STEP 20")
             except TimeoutException:
-                print("Could not find new policy premium field")
+                log_with_thread("Could not find new policy premium field", "WARNING", "STEP 20")
             
             policy_start_date = "Not found"
             try:
-                start_date_element = extended_wait.until(
+                start_date_element = WebDriverWait(driver, 5).until(  # Reduced from extended_wait (15s) to 5s
                     EC.presence_of_element_located((By.CSS_SELECTOR, "li[data-pgr-id='txtStartsOn'] span"))
                 )
                 policy_start_date = start_date_element.text.strip()
-                print(f"Policy starts on: {policy_start_date}")
+                log_with_thread(f"Policy starts on: {policy_start_date}", "SUCCESS", "STEP 20")
             except TimeoutException:
-                print("Could not find policy start date field")
+                log_with_thread("Could not find policy start date field", "WARNING", "STEP 20")
             
             new_premium_description = "Not found"
             try:
@@ -3709,61 +3714,75 @@ async def _shared_automation_logic(request: PolicyRequest, thread_id: int):
         # STEP 21: View upcoming payments, scrape schedule, and close modal
         # -------------------------------------------------------------------------
         
-        print("Looking for 'View upcoming payments' link...")
+        log_with_thread("Looking for 'View upcoming payments' link...", "STEP", "STEP 21")
         
         payment_schedule: List[Dict[str, str]] = []
         installment_fee_note = "Not found"
         button_found = False
         
-        # Try multiple selectors to find the "View upcoming payments" button
+        # Optimized selectors - try most specific first for faster finding
         selectors = [
-            (By.CSS_SELECTOR, "button[data-pgr-id='btnViewUpcomingPayments']"),
+            (By.CSS_SELECTOR, "button[data-pgr-id='btnViewUpcomingPayments']"),  # Most specific - try first
+            (By.XPATH, "//button[contains(@data-pgr-id, 'ViewUpcomingPayments')]"),
             (By.XPATH, "//span[contains(@class, 'button-link')]//span[contains(text(), 'View upcoming payments')]"),
             (By.XPATH, "//span[contains(@class, 'linkContainer') and contains(text(), 'View upcoming payments')]"),
             (By.XPATH, "//span[contains(text(), 'View upcoming payments')]"),
             (By.CSS_SELECTOR, "span.button-link"),
         ]
         
-        for attempt in range(3):
+        # Optimized: Try to find button once, then wait longer for table to load
+        view_payments_button = None
+        button_clicked = False
+        
+        # Try each selector with short timeout to find button quickly
+        for by, selector in selectors:
             try:
-                view_payments_button = None
-                
-                # Try each selector until one works
-                for by, selector in selectors:
-                    try:
-                        view_payments_button = WebDriverWait(driver, 2).until(
-                            EC.element_to_be_clickable((by, selector))
-                        )
-                        print(f"Found 'View upcoming payments' button using selector: {selector}")
-                        button_found = True
-                        break
-                    except TimeoutException:
-                        continue
-                
-                if not view_payments_button:
-                    print(f"'View upcoming payments' button not found (attempt {attempt + 1}), retrying...")
-                    time.sleep(1)
-                    continue
-                
-                driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", view_payments_button)
-                time.sleep(0.5)
-                driver.execute_script("arguments[0].click();", view_payments_button)
-                print(f"Clicked 'View upcoming payments' button (attempt {attempt + 1})")
-                
-                # Wait for the payment schedule table to appear
-                extended_wait.until(
-                    EC.presence_of_element_located((By.CSS_SELECTOR, "table[data-pgr-id='tblPaymentSchedule']"))
+                view_payments_button = WebDriverWait(driver, 2).until(
+                    EC.element_to_be_clickable((by, selector))
                 )
-                payment_schedule = scrape_payment_table(driver)
-                installment_fee_note = scrape_installment_note(driver)
-                close_payment_modal(driver)
+                log_with_thread(f"Found 'View upcoming payments' button using selector: {selector}", "SUCCESS", "STEP 21")
+                button_found = True
                 break
             except TimeoutException:
-                print(f"'View upcoming payments' button or table not ready (attempt {attempt + 1}), retrying...")
-                time.sleep(1)
+                continue
+        
+        if view_payments_button:
+            try:
+                driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", view_payments_button)
+                time.sleep(0.2)  # Minimal wait before click
+                driver.execute_script("arguments[0].click();", view_payments_button)
+                log_with_thread("Clicked 'View upcoming payments' button", "SUCCESS", "STEP 21")
+                button_clicked = True
+                
+                # Give modal a moment to start appearing
+                time.sleep(0.5)
+                
+                # Wait for the payment schedule table to appear - increased timeout since table loads slowly
+                log_with_thread("Waiting for payment schedule table to appear...", "WAIT", "STEP 21")
+                try:
+                    # First check if modal container is present (faster check)
+                    WebDriverWait(driver, 3).until(
+                        EC.any_of(
+                            EC.presence_of_element_located((By.CSS_SELECTOR, "pui-modal-body")),
+                            EC.presence_of_element_located((By.CSS_SELECTOR, "table[data-pgr-id='tblPaymentSchedule']"))
+                        )
+                    )
+                    
+                    # Now wait for the actual table with longer timeout
+                    WebDriverWait(driver, 10).until(  # Increased to 10s since table loads slowly
+                        EC.presence_of_element_located((By.CSS_SELECTOR, "table[data-pgr-id='tblPaymentSchedule']"))
+                    )
+                    log_with_thread("Payment schedule table found, scraping data...", "INFO", "STEP 21")
+                    payment_schedule = scrape_payment_table(driver)
+                    installment_fee_note = scrape_installment_note(driver)
+                    close_payment_modal(driver)
+                    log_with_thread(f"Scraped {len(payment_schedule)} payment entries", "SUCCESS", "STEP 21")
+                except TimeoutException:
+                    log_with_thread("Payment schedule table not found after click - modal may still be loading", "WARNING", "STEP 21")
             except WebDriverException as click_error:
-                print(f"Error interacting with payment schedule modal (attempt {attempt + 1}): {click_error}")
-                time.sleep(1)
+                log_with_thread(f"Error clicking payment button: {click_error}", "WARNING", "STEP 21")
+        else:
+            log_with_thread("'View upcoming payments' button not found", "WARNING", "STEP 21")
 
         if not payment_schedule and button_found:
             print("⚠️ Warning: 'View upcoming payments' button was clicked but payment schedule table not found. Continuing to next step...")
@@ -3793,29 +3812,29 @@ async def _shared_automation_logic(request: PolicyRequest, thread_id: int):
         # STEP 22: Scrape "effect on rate for the entire policy period" coverage comparison
         # -------------------------------------------------------------------------
         
-        print("Looking for 'effect on rate for the entire policy period' link...")
+        log_with_thread("Looking for 'effect on rate for the entire policy period' link...", "STEP", "STEP 22")
         
         try:
-            # Find and click the effect on rate link
-            effect_on_rate_link = extended_wait.until(lambda d: find_effect_on_rate_link(d))
-            print("Found 'effect on rate for the entire policy period' link")
+            # Find and click the effect on rate link with shorter timeout
+            effect_on_rate_link = WebDriverWait(driver, 5).until(lambda d: find_effect_on_rate_link(d))  # Reduced from extended_wait (15s) to 5s
+            log_with_thread("Found 'effect on rate for the entire policy period' link", "SUCCESS", "STEP 22")
             
             # Scroll to the link
             driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", effect_on_rate_link)
-            time.sleep(1)
+            time.sleep(0.5)  # Reduced from 1s to 0.5s
             
             # Click the link using JavaScript
             driver.execute_script("arguments[0].click();", effect_on_rate_link)
-            print("Clicked 'effect on rate for the entire policy period' link")
+            log_with_thread("Clicked 'effect on rate for the entire policy period' link", "SUCCESS", "STEP 22")
             
             # Wait for the modal to appear
-            time.sleep(2)
+            time.sleep(1)  # Reduced from 2s to 1s
             
-            # Wait for the modal content to be visible
-            extended_wait.until(
+            # Wait for the modal content to be visible with shorter timeout
+            WebDriverWait(driver, 5).until(  # Reduced from extended_wait (15s) to 5s
                 EC.presence_of_element_located((By.CSS_SELECTOR, "pui-modal-body"))
             )
-            print("Effect on rate modal loaded")
+            log_with_thread("Effect on rate modal loaded", "SUCCESS", "STEP 22")
             
             # Initialize data structure for storing all scraped data
             effect_on_rate_data = {
@@ -3965,14 +3984,14 @@ async def _shared_automation_logic(request: PolicyRequest, thread_id: int):
                 
                 # Scroll to button
                 driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", close_button)
-                time.sleep(1)
+                time.sleep(0.3)  # Reduced from 1s to 0.3s
                 
                 # Click the close button using JavaScript
                 driver.execute_script("arguments[0].click();", close_button)
-                print("Clicked close button - effect on rate modal closed")
+                log_with_thread("Clicked close button - effect on rate modal closed", "SUCCESS", "STEP 22")
                 
                 # Wait for modal to close
-                time.sleep(1)
+                time.sleep(0.3)  # Reduced from 1s to 0.3s
                 
             except Exception as e:
                 print(f"Could not find or click close button: {str(e)}")
@@ -3999,18 +4018,18 @@ async def _shared_automation_logic(request: PolicyRequest, thread_id: int):
         # STEP 23: Click "Save this update for later" checkbox
         # -------------------------------------------------------------------------
         
-        print("Looking for 'Save this update for later' checkbox...")
+        log_with_thread("Looking for 'Save this update for later' checkbox...", "STEP", "STEP 23")
         
         try:
             if not click_save_for_later_option(driver):
                 raise TimeoutException("Save for later option not found")
             
-            print("Clicked 'Save this update for later' checkbox")
+            log_with_thread("Clicked 'Save this update for later' checkbox", "SUCCESS", "STEP 23")
             
-            time.sleep(2)
+            time.sleep(0.5)  # Reduced from 2s to 0.5s
             
-            print(f"After checkbox click - Title: {driver.title}")
-            print(f"After checkbox click - URL: {driver.current_url}")
+            log_with_thread(f"After checkbox click - Title: {driver.title}", "INFO", "STEP 23")
+            log_with_thread(f"After checkbox click - URL: {driver.current_url}", "INFO", "STEP 23")
             
         except TimeoutException:
             print("Could not find 'Save this update for later' checkbox")
@@ -4023,10 +4042,10 @@ async def _shared_automation_logic(request: PolicyRequest, thread_id: int):
         # STEP 24: Click the final "Continue" button and wait for next page to load
         # -------------------------------------------------------------------------
         
-        print("Looking for final 'Continue' button...")
+        log_with_thread("Looking for final 'Continue' button...", "STEP", "STEP 24")
         
         try:
-            final_continue_button = extended_wait.until(
+            final_continue_button = WebDriverWait(driver, 10).until(  # Reduced from extended_wait (15s) to 10s
                 EC.element_to_be_clickable(
                     (
                         By.XPATH,
@@ -4034,27 +4053,29 @@ async def _shared_automation_logic(request: PolicyRequest, thread_id: int):
                     )
                 )
             )
-            print("Found final 'Continue' button")
+            log_with_thread("Found final 'Continue' button", "SUCCESS", "STEP 24")
             
             previous_url = driver.current_url
             driver.execute_script("arguments[0].scrollIntoView(true);", final_continue_button)
-            time.sleep(1)
+            time.sleep(0.3)  # Reduced from 1s to 0.3s
             
             driver.execute_script("arguments[0].click();", final_continue_button)
-            print("Clicked final 'Continue' button")
+            log_with_thread("Clicked final 'Continue' button", "SUCCESS", "STEP 24")
             
+            # Reduced wait time for URL change - if it doesn't change quickly, proceed anyway
             try:
-                WebDriverWait(driver, 15).until(EC.url_changes(previous_url))
+                WebDriverWait(driver, 5).until(EC.url_changes(previous_url))  # Reduced from 15s to 5s
+                log_with_thread("URL changed after final Continue", "SUCCESS", "STEP 24")
             except TimeoutException:
-                print("URL did not change after final Continue; proceeding with current page state")
+                log_with_thread("URL did not change after final Continue; proceeding with current page state", "INFO", "STEP 24")
             
-            time.sleep(2)
+            time.sleep(0.5)  # Reduced from 2s to 0.5s
             
             final_page_title = driver.title
             final_page_url = driver.current_url
             
-            print(f"After final Continue click - Title: {final_page_title}")
-            print(f"After final Continue click - URL: {final_page_url}")
+            log_with_thread(f"After final Continue click - Title: {final_page_title}", "INFO", "STEP 24")
+            log_with_thread(f"After final Continue click - URL: {final_page_url}", "INFO", "STEP 24")
             
         except TimeoutException:
             print("Could not find final 'Continue' button")
@@ -7363,14 +7384,14 @@ async def _shared_automation_logic(request: PolicyRequest, thread_id: int):
                 
                 # Scroll to button
                 driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", close_button)
-                time.sleep(1)
+                time.sleep(0.3)  # Reduced from 1s to 0.3s
                 
                 # Click the close button using JavaScript
                 driver.execute_script("arguments[0].click();", close_button)
-                print("Clicked close button - effect on rate modal closed")
+                log_with_thread("Clicked close button - effect on rate modal closed", "SUCCESS", "STEP 22")
                 
                 # Wait for modal to close
-                time.sleep(1)
+                time.sleep(0.3)  # Reduced from 1s to 0.3s
                 
             except Exception as e:
                 print(f"Could not find or click close button: {str(e)}")
