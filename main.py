@@ -2742,15 +2742,18 @@ async def _shared_automation_logic(request: PolicyRequest, thread_id: int):
             
             # If "yes" was selected, wait for the violation dropdown to start appearing
             if driver_violations_target == "Y":
+                log_with_thread("Waiting for violation dropdown to appear after selecting 'Yes'...", "WAIT", "STEP 15")
                 try:
-                    # Wait for any indication that the form is updating
-                    WebDriverWait(driver, 10).until(
+                    # Wait for any indication that the form is updating - check for the dropdown ID or any violation-related select
+                    WebDriverWait(driver, 15).until(
                         lambda d: "ddlDriverViolationCode" in d.page_source or 
-                                 len(d.find_elements(By.CSS_SELECTOR, "select[data-pgr-id*='Violation']")) > 0
+                                 "DriverViolationCode" in d.page_source or
+                                 len(d.find_elements(By.CSS_SELECTOR, "select[data-pgr-id*='Violation']")) > 0 or
+                                 len(d.find_elements(By.XPATH, "//select[starts-with(@id, 'DriverViolationCode')]")) > 0
                     )
-                    print("Violation dropdown area detected in page")
+                    log_with_thread("Violation dropdown area detected in page", "SUCCESS", "STEP 15")
                 except TimeoutException:
-                    print("Warning: Violation dropdown not immediately detected, will retry in next step")
+                    log_with_thread("Warning: Violation dropdown not immediately detected, will retry in next step", "WARNING", "STEP 15")
             
             print(f"After driver violations selection - Title: {driver.title}")
             print(f"After driver violations selection - URL: {driver.current_url}")
@@ -2873,52 +2876,61 @@ async def _shared_automation_logic(request: PolicyRequest, thread_id: int):
                     )
                 )
             
-            # Wait a bit longer in headless mode for the dropdown to appear after selecting "yes"
-            time.sleep(2)
+            # Wait longer for the dropdown to appear after selecting "yes" - it's dynamically loaded
+            log_with_thread("Waiting for violation code dropdown to appear after selecting 'Yes'...", "WAIT", "STEP 16")
+            time.sleep(4)  # Increased wait time for dynamic content
             
             try:
                 violation_dropdown = None
                 
-                # Try multiple selectors with longer waits for headless mode
+                # Try multiple selectors - the dropdown has dynamic ID (DriverViolationCode200, etc.)
+                # Based on HTML: id="DriverViolationCode200", data-pgr-id="ddlDriverViolationCode", data-field-name="DriverViolationCode"
                 selectors = [
                     (By.CSS_SELECTOR, "select[data-pgr-id='ddlDriverViolationCode']"),
-                    (By.XPATH, "//select[contains(@data-pgr-id, 'DriverViolationCode')]"),
+                    (By.XPATH, "//select[starts-with(@id, 'DriverViolationCode')]"),  # Matches DriverViolationCode200, etc.
                     (By.XPATH, "//select[contains(@id, 'DriverViolationCode')]"),
+                    (By.XPATH, "//select[contains(@data-pgr-id, 'ddlDriverViolationCode')]"),
                     (By.CSS_SELECTOR, "select[data-field-name='DriverViolationCode']"),
+                    (By.XPATH, "//select[@data-field-name='DriverViolationCode']"),
                 ]
                 
                 for selector_type, selector_value in selectors:
                     try:
-                        print(f"Trying to find violation dropdown with selector: {selector_value}")
-                        violation_dropdown = WebDriverWait(driver, 10).until(
+                        log_with_thread(f"Trying to find violation dropdown with selector: {selector_value}", "INFO", "STEP 16")
+                        violation_dropdown = WebDriverWait(driver, 15).until(
                             EC.presence_of_element_located((selector_type, selector_value))
                         )
-                        print(f"Found driver violation code dropdown using selector: {selector_value}")
+                        log_with_thread(f"Found driver violation code dropdown using selector: {selector_value}", "SUCCESS", "STEP 16")
                         break
                     except TimeoutException:
                         continue
                 
                 if not violation_dropdown:
-                    # Last attempt: wait a bit more and try the primary selector again
-                    time.sleep(2)
+                    # Wait a bit more and try again - sometimes the dropdown takes time to render
+                    log_with_thread("Dropdown not found yet, waiting additional time...", "WAIT", "STEP 16")
+                    time.sleep(3)
                     try:
-                        violation_dropdown = WebDriverWait(driver, 10).until(
+                        violation_dropdown = WebDriverWait(driver, 15).until(
                             EC.element_to_be_clickable((By.CSS_SELECTOR, "select[data-pgr-id='ddlDriverViolationCode']"))
                         )
-                        print("Found driver violation code dropdown on retry")
+                        log_with_thread("Found driver violation code dropdown on retry", "SUCCESS", "STEP 16")
                     except TimeoutException:
                         # Try to find any select element that might be the violation dropdown
+                        log_with_thread("Searching all select elements on page...", "INFO", "STEP 16")
                         all_selects = driver.find_elements(By.TAG_NAME, "select")
-                        print(f"Found {len(all_selects)} select elements on page")
+                        log_with_thread(f"Found {len(all_selects)} select elements on page", "INFO", "STEP 16")
                         for sel in all_selects:
                             try:
                                 data_pgr_id = sel.get_attribute("data-pgr-id")
                                 data_field_name = sel.get_attribute("data-field-name")
                                 element_id = sel.get_attribute("id")
-                                print(f"Select element - data-pgr-id: {data_pgr_id}, data-field-name: {data_field_name}, id: {element_id}")
-                                if data_pgr_id and "Violation" in data_pgr_id:
+                                log_with_thread(f"Select element - data-pgr-id: {data_pgr_id}, data-field-name: {data_field_name}, id: {element_id}", "DEBUG", "STEP 16")
+                                # Check if this is the violation dropdown by any of its attributes
+                                if (data_pgr_id and ("Violation" in data_pgr_id or "ddlDriverViolationCode" in data_pgr_id)) or \
+                                   (data_field_name and "Violation" in data_field_name) or \
+                                   (element_id and "Violation" in element_id and element_id.startswith("DriverViolationCode")):
                                     violation_dropdown = sel
-                                    print(f"Found violation dropdown by inspecting all selects: {data_pgr_id}")
+                                    log_with_thread(f"Found violation dropdown by inspecting all selects: {data_pgr_id or element_id}", "SUCCESS", "STEP 16")
                                     break
                             except Exception:
                                 continue
@@ -2942,7 +2954,7 @@ async def _shared_automation_logic(request: PolicyRequest, thread_id: int):
                 )
                 
                 violation_select.select_by_value(violation_value_selected)
-                print(f"Selected driver violation value: {violation_value_selected}")
+                log_with_thread(f"Selected driver violation value: {violation_value_selected}", "SUCCESS", "STEP 16")
                 
                 for option in violation_select.options:
                     if option.get_attribute("value") == violation_value_selected:
@@ -2955,18 +2967,96 @@ async def _shared_automation_logic(request: PolicyRequest, thread_id: int):
                 
                 time.sleep(2)
                 
-                print(f"After violation code selection - Title: {driver.title}")
-                print(f"After violation code selection - URL: {driver.current_url}")
+                # STEP 16.1: Fill in the violation date field that appears after selecting violation code
+                log_with_thread("Waiting for violation date field to appear...", "WAIT", "STEP 16.1")
+                # Use hardcoded date "10/10/2025" for violation date field (not the driver effective date)
+                violation_date = "10/10/2025"
+                log_with_thread(f"Filling violation date field with: {violation_date}", "INFO", "STEP 16.1")
+                
+                try:
+                    # Wait for the date field to appear after violation code selection
+                    time.sleep(2)
+                    
+                    violation_date_field = None
+                    date_selectors = [
+                        (By.XPATH, "//input[contains(@data-pgr-id, 'Violation') and contains(@data-pgr-id, 'Date')]"),
+                        (By.XPATH, "//input[contains(@id, 'Violation') and contains(@id, 'Date')]"),
+                        (By.XPATH, "//input[contains(@data-field-name, 'Violation') and contains(@data-field-name, 'Date')]"),
+                        (By.XPATH, "//input[@type='text' and contains(@placeholder, 'date')]"),
+                        (By.XPATH, "//input[@type='text' and contains(@placeholder, 'Date')]"),
+                        (By.CSS_SELECTOR, "input[data-pgr-id*='Violation'][data-pgr-id*='Date']"),
+                        (By.CSS_SELECTOR, "input[data-field-name*='Violation'][data-field-name*='Date']"),
+                    ]
+                    
+                    for selector_type, selector_value in date_selectors:
+                        try:
+                            log_with_thread(f"Trying to find violation date field with selector: {selector_value}", "DEBUG", "STEP 16.1")
+                            violation_date_field = WebDriverWait(driver, 10).until(
+                                EC.presence_of_element_located((selector_type, selector_value))
+                            )
+                            log_with_thread(f"Found violation date field using selector: {selector_value}", "SUCCESS", "STEP 16.1")
+                            break
+                        except TimeoutException:
+                            continue
+                    
+                    if not violation_date_field:
+                        # Try to find any date input field near the violation dropdown
+                        log_with_thread("Searching for date input fields near violation section...", "INFO", "STEP 16.1")
+                        all_inputs = driver.find_elements(By.TAG_NAME, "input")
+                        for inp in all_inputs:
+                            try:
+                                inp_id = inp.get_attribute("id") or ""
+                                inp_data_pgr = inp.get_attribute("data-pgr-id") or ""
+                                inp_data_field = inp.get_attribute("data-field-name") or ""
+                                inp_type = inp.get_attribute("type") or ""
+                                
+                                # Check if it's a date-related input near the violation section
+                                if inp_type in ["text", "date"]:
+                                    if ("violation" in inp_id.lower() and "date" in inp_id.lower()) or \
+                                       ("violation" in inp_data_pgr.lower() and "date" in inp_data_pgr.lower()) or \
+                                       ("violation" in inp_data_field.lower() and "date" in inp_data_field.lower()):
+                                        violation_date_field = inp
+                                        log_with_thread(f"Found violation date field by inspecting inputs: {inp_id or inp_data_pgr}", "SUCCESS", "STEP 16.1")
+                                        break
+                            except Exception:
+                                continue
+                    
+                    if violation_date_field:
+                        # Scroll to the field and fill it
+                        driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", violation_date_field)
+                        time.sleep(0.5)
+                        
+                        # Clear and fill the date field
+                        violation_date_field.clear()
+                        time.sleep(0.3)
+                        violation_date_field.send_keys(violation_date)
+                        
+                        # Trigger events to ensure the field is updated
+                        driver.execute_script("arguments[0].dispatchEvent(new Event('input', { bubbles: true }));", violation_date_field)
+                        driver.execute_script("arguments[0].dispatchEvent(new Event('change', { bubbles: true }));", violation_date_field)
+                        driver.execute_script("arguments[0].dispatchEvent(new Event('blur', { bubbles: true }));", violation_date_field)
+                        
+                        log_with_thread(f"Filled violation date field with: {violation_date}", "SUCCESS", "STEP 16.1")
+                        time.sleep(1)
+                    else:
+                        log_with_thread("Could not find violation date field, continuing...", "WARNING", "STEP 16.1")
+                        
+                except Exception as date_error:
+                    log_with_thread(f"Error filling violation date field: {str(date_error)}", "WARNING", "STEP 16.1")
+                    # Don't fail the entire process if date field can't be filled
+                
+                log_with_thread(f"After violation code selection - Title: {driver.title}", "INFO", "STEP 16")
+                log_with_thread(f"After violation code selection - URL: {driver.current_url}", "INFO", "STEP 16")
                 
             except TimeoutException as e:
-                print(f"Could not find driver violation code dropdown: {str(e)}")
+                log_with_thread(f"Could not find driver violation code dropdown: {str(e)}", "ERROR", "STEP 16")
                 # Print page source snippet for debugging
                 try:
                     page_source = driver.page_source
                     if "ddlDriverViolationCode" in page_source:
-                        print("Dropdown ID found in page source, but element not accessible")
+                        log_with_thread("Dropdown ID found in page source, but element not accessible", "WARNING", "STEP 16")
                     else:
-                        print("Dropdown ID not found in page source")
+                        log_with_thread("Dropdown ID not found in page source", "ERROR", "STEP 16")
                 except Exception:
                     pass
                 raise HTTPException(
@@ -3048,59 +3138,58 @@ async def _shared_automation_logic(request: PolicyRequest, thread_id: int):
                     date_field = WebDriverWait(driver, 5).until(
                         EC.presence_of_element_located((By.CSS_SELECTOR, "input[data-pgr-id='txtDriverViolationDateDisplay']"))
                     )
-                    print("Found driver violation date field by data-pgr-id")
+                    log_with_thread("Found driver violation date field by data-pgr-id", "SUCCESS", "STEP 16.2")
                 except TimeoutException:
                     # Try by type and data-field-name
                     try:
                         date_field = WebDriverWait(driver, 5).until(
                             EC.presence_of_element_located((By.CSS_SELECTOR, "input[type='puidate'][data-field-name='DriverViolationDateDisplay']"))
                         )
-                        print("Found driver violation date field by type and data-field-name")
+                        log_with_thread("Found driver violation date field by type and data-field-name", "SUCCESS", "STEP 16.2")
                     except TimeoutException:
                         # Try by ID pattern
                         try:
                             date_field = WebDriverWait(driver, 5).until(
                                 EC.presence_of_element_located((By.XPATH, "//input[contains(@id, 'DriverViolationDateDisplay')]"))
                             )
-                            print("Found driver violation date field by ID pattern")
+                            log_with_thread("Found driver violation date field by ID pattern", "SUCCESS", "STEP 16.2")
                         except TimeoutException:
                             raise TimeoutException("Could not find driver violation date field with any selector")
                 
                 driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", date_field)
                 time.sleep(0.5)
                 
-                # Get the date from date_to_add_driver
-                violation_date = request.date_to_add_driver.strip() if request.date_to_add_driver else ""
-                if not violation_date:
-                    print("Warning: date_to_add_driver is empty, cannot fill violation date field")
-                else:
-                    # For puidate input type, we need to set the value and trigger events
-                    # Clear the field first
-                    driver.execute_script("arguments[0].value = '';", date_field)
-                    driver.execute_script("arguments[0].focus();", date_field)
-                    time.sleep(0.3)
-                    
-                    # Set the date value
-                    driver.execute_script("arguments[0].value = arguments[1];", date_field, violation_date)
-                    
-                    # Trigger multiple events to ensure the date is properly set
-                    driver.execute_script("arguments[0].dispatchEvent(new Event('input', { bubbles: true }));", date_field)
-                    driver.execute_script("arguments[0].dispatchEvent(new Event('change', { bubbles: true }));", date_field)
-                    driver.execute_script("arguments[0].dispatchEvent(new Event('blur', { bubbles: true }));", date_field)
-                    
-                    # Also try setting via setAttribute for puidate inputs
-                    driver.execute_script("arguments[0].setAttribute('value', arguments[1]);", date_field, violation_date)
-                    
-                    print(f"Filled driver violation date field with: {violation_date}")
-                    time.sleep(1)
-                    
-                    print(f"After date field fill - Title: {driver.title}")
-                    print(f"After date field fill - URL: {driver.current_url}")
+                # Use hardcoded date "10/10/2025" for violation date field (not the driver effective date)
+                violation_date = "10/10/2025"
+                log_with_thread(f"Filling violation date field with hardcoded date: {violation_date}", "INFO", "STEP 16.2")
+                
+                # For puidate input type, we need to set the value and trigger events
+                # Clear the field first
+                driver.execute_script("arguments[0].value = '';", date_field)
+                driver.execute_script("arguments[0].focus();", date_field)
+                time.sleep(0.3)
+                
+                # Set the date value
+                driver.execute_script("arguments[0].value = arguments[1];", date_field, violation_date)
+                
+                # Trigger multiple events to ensure the date is properly set
+                driver.execute_script("arguments[0].dispatchEvent(new Event('input', { bubbles: true }));", date_field)
+                driver.execute_script("arguments[0].dispatchEvent(new Event('change', { bubbles: true }));", date_field)
+                driver.execute_script("arguments[0].dispatchEvent(new Event('blur', { bubbles: true }));", date_field)
+                
+                # Also try setting via setAttribute for puidate inputs
+                driver.execute_script("arguments[0].setAttribute('value', arguments[1]);", date_field, violation_date)
+                
+                log_with_thread(f"Filled driver violation date field with: {violation_date}", "SUCCESS", "STEP 16.2")
+                time.sleep(1)
+                
+                log_with_thread(f"After date field fill - Title: {driver.title}", "INFO", "STEP 16.2")
+                log_with_thread(f"After date field fill - URL: {driver.current_url}", "INFO", "STEP 16.2")
                 
             except TimeoutException:
-                print("Driver violation date field not found - may not be required for this violation type")
+                log_with_thread("Driver violation date field not found - may not be required for this violation type", "WARNING", "STEP 16.2")
             except Exception as e:
-                print(f"Error handling date field: {str(e)}")
+                log_with_thread(f"Error handling date field: {str(e)}", "WARNING", "STEP 16.2")
                 # Don't raise exception, as date field may not always appear
         
         else:
@@ -3176,15 +3265,18 @@ async def _shared_automation_logic(request: PolicyRequest, thread_id: int):
             
             # If "yes" was selected, wait for the filing state dropdown to start appearing
             if filing_target_value == "Y":
+                log_with_thread("Waiting for filing state dropdown to appear after selecting 'Yes'...", "WAIT", "STEP 17")
                 try:
-                    # Wait for any indication that the form is updating
-                    WebDriverWait(driver, 10).until(
+                    # Wait for any indication that the form is updating - check for the dropdown ID or any filing-related select
+                    WebDriverWait(driver, 15).until(
                         lambda d: "ddlDriverFilingState" in d.page_source or 
-                                 len(d.find_elements(By.CSS_SELECTOR, "select[data-pgr-id*='FilingState']")) > 0
+                                 "DriverFilingState" in d.page_source or
+                                 len(d.find_elements(By.CSS_SELECTOR, "select[data-pgr-id*='FilingState']")) > 0 or
+                                 len(d.find_elements(By.XPATH, "//select[starts-with(@id, 'DriverFilingState')]")) > 0
                     )
-                    print("Filing state dropdown area detected in page")
+                    log_with_thread("Filing state dropdown area detected in page", "SUCCESS", "STEP 17")
                 except TimeoutException:
-                    print("Warning: Filing state dropdown not immediately detected, will retry in next step")
+                    log_with_thread("Warning: Filing state dropdown not immediately detected, will retry in next step", "WARNING", "STEP 17")
             
             print(f"After driver filing selection - Title: {driver.title}")
             print(f"After driver filing selection - URL: {driver.current_url}")
@@ -3221,22 +3313,24 @@ async def _shared_automation_logic(request: PolicyRequest, thread_id: int):
             
             print(f"Selecting driver filing state using input: {filing_state_input_raw}")
             
-            # Wait a bit longer in headless mode for the dropdown to appear after selecting "yes"
-            time.sleep(3)
+            # Wait longer for the dropdown to appear after selecting "yes" - it's dynamically loaded
+            log_with_thread("Waiting for filing state dropdown to appear after selecting 'Yes'...", "WAIT", "STEP 18")
+            time.sleep(4)  # Increased wait time for dynamic content
             
             try:
                 filing_state_dropdown = None
                 
-                # Try multiple selectors with longer waits for headless mode
+                # Try multiple selectors - the dropdown has dynamic ID (DriverFilingState300, etc.)
+                # Based on HTML: id="DriverFilingState300", data-pgr-id="ddlDriverFilingState", data-field-name="DriverFilingState"
                 # First try visibility (element must be visible), then presence (element exists but might be hidden)
                 selectors = [
                     (By.CSS_SELECTOR, "select[data-pgr-id='ddlDriverFilingState']"),
-                    (By.CSS_SELECTOR, "select[data-field-name='DriverFilingState']"),
-                    (By.XPATH, "//select[@name='DriverFilingState300' or starts-with(@name, 'DriverFilingState')]"),
+                    (By.XPATH, "//select[starts-with(@id, 'DriverFilingState')]"),  # Matches DriverFilingState300, etc.
                     (By.XPATH, "//select[contains(@id, 'DriverFilingState')]"),
-                    (By.XPATH, "//select[contains(@data-pgr-id, 'DriverFilingState')]"),
+                    (By.CSS_SELECTOR, "select[data-field-name='DriverFilingState']"),
+                    (By.XPATH, "//select[@data-field-name='DriverFilingState']"),
+                    (By.XPATH, "//select[contains(@data-pgr-id, 'ddlDriverFilingState')]"),
                     (By.XPATH, "//select[contains(@data-pgr-id, 'FilingState')]"),
-                    (By.XPATH, "//select[contains(@id, 'FilingState')]"),
                 ]
                 
                 # First try to find visible elements
