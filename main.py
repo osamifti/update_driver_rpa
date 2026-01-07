@@ -22,12 +22,75 @@ import os
 import time
 import re
 import asyncio
+import threading
+import queue
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import json
 from typing import Any, Dict, List, Optional
 from selenium.webdriver.remote.webelement import WebElement
+from collections import defaultdict
 
-# Global variable to store OTP
+# Thread-safe OTP queue system
+# Each browser instance gets OTPs in order: first OTP goes to first browser, second OTP to second browser, etc.
+otp_queue = queue.Queue()  # Thread-safe queue for incoming OTPs
+otp_waiters = {}  # Dictionary mapping thread_id to asyncio.Event for waiting
+otp_lock = threading.Lock()  # Lock for thread-safe operations
+
+# Session manager to track browser instances per thread
+session_manager = {
+    "sessions": {},  # thread_id -> {"driver": driver, "request_id": str, "start_time": float}
+    "lock": threading.Lock(),  # Lock for thread-safe session operations
+    "next_thread_id": 1  # Counter for unique thread IDs
+}
+
+# Lock for Chrome user data directory access and cookie synchronization
+# Chrome doesn't allow multiple instances to use the same user data directory simultaneously
+# So we use separate directories per thread but sync cookies from a master session
+chrome_session_lock = threading.Lock()
+master_session_dir = os.path.join(os.getcwd(), "chrome_sessions", "master_session")
+
+def get_thread_id():
+    """Get or create a unique thread ID for the current thread."""
+    thread_id = getattr(threading.current_thread(), 'bot_thread_id', None)
+    if thread_id is None:
+        with session_manager["lock"]:
+            thread_id = session_manager["next_thread_id"]
+            session_manager["next_thread_id"] += 1
+            threading.current_thread().bot_thread_id = thread_id
+    return thread_id
+
+def log_with_thread(message: str, level: str = "INFO", step: Optional[str] = None):
+    """
+    Log message with thread identification and optional step information.
+    
+    Args:
+        message: Message to log
+        level: Log level (INFO, WARNING, ERROR, SUCCESS, STEP, WAIT, DEBUG)
+        step: Optional step number/name (e.g., "STEP 1", "STEP 2.1", "Login")
+    """
+    thread_id = get_thread_id()
+    thread_name = threading.current_thread().name
+    timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    
+    # Map level to emoji
+    emoji_map = {
+        "INFO": "ℹ️",
+        "WARNING": "⚠️",
+        "ERROR": "❌",
+        "SUCCESS": "✅",
+        "DEBUG": "🔍",
+        "WAIT": "⏳",
+        "STEP": "📋"
+    }
+    emoji = emoji_map.get(level, "ℹ️")
+    
+    # Format step information if provided
+    step_prefix = f"[{step}] " if step else ""
+    
+    print(f"[Thread-{thread_id:03d} | {thread_name}] {emoji} {step_prefix}{message}")
+
+# Legacy OTP storage (kept for backward compatibility, but will use queue system)
 otp_storage = {"otp": None, "timestamp": None}
 
 # Initialize FastAPI app
@@ -179,17 +242,27 @@ class StepEightContinuationRequest(BaseModel):
 
 def setup_chrome_driver():
     """
-    Configure and initialize Chrome WebDriver with appropriate options.
+    Configure and initialize Chrome WebDriver with persistent session support.
+    
+    Uses a shared user data directory to maintain login sessions across requests.
+    This eliminates the need for OTP on subsequent requests if already logged in.
     
     Returns:
         webdriver.Chrome: Configured Chrome WebDriver instance
         
     Note:
         - Runs in headless mode (browser window not visible)
+        - Uses persistent user data directory for session reuse
         - Disables GPU and sandbox for compatibility
         - Sets download directory for PDF files
+        - Uses dynamic debugging port to support concurrent browsers
     """
     chrome_options = Options()
+    
+    # Get thread ID to create unique debugging port for concurrent browsers
+    thread_id = get_thread_id()
+    # Use port range 9222-9322 (100 ports should be enough)
+    debug_port = 9222 + (thread_id % 100)
     
     # Enable headless mode (browser window not visible)
     chrome_options.add_argument("--headless")
@@ -200,16 +273,51 @@ def setup_chrome_driver():
     chrome_options.add_argument("--disable-software-rasterizer")
     chrome_options.add_argument("--disable-extensions")
     chrome_options.add_argument("--disable-setuid-sandbox")
-    chrome_options.add_argument("--remote-debugging-port=9222")
+    chrome_options.add_argument(f"--remote-debugging-port={debug_port}")
     
-    # Add logging for debugging
-    print("🔧 Initializing Chrome WebDriver in headless mode...")
+    # Set up persistent user data directory for session reuse
+    # Chrome doesn't allow multiple instances to use the same user data directory simultaneously
+    # Solution: Use separate user data directories per thread, but they all share the same session
+    # by using the same cookies. Each thread gets its own directory to avoid conflicts.
+    thread_id = get_thread_id()
+    user_data_dir = os.path.join(os.getcwd(), "chrome_sessions", f"thread_{thread_id}")
+    os.makedirs(user_data_dir, exist_ok=True)
+    
+    # Ensure master session directory exists
+    os.makedirs(master_session_dir, exist_ok=True)
+    
+    # Copy cookies from master session if it exists (for session reuse)
+    # This allows all threads to share the same login session
+    master_cookies_file = os.path.join(master_session_dir, "Default", "Cookies")
+    thread_cookies_file = os.path.join(user_data_dir, "Default", "Cookies")
+    thread_cookies_dir = os.path.dirname(thread_cookies_file)
+    
+    if os.path.exists(master_cookies_file) and os.path.exists(thread_cookies_dir):
+        try:
+            import shutil
+            if not os.path.exists(thread_cookies_file):
+                os.makedirs(thread_cookies_dir, exist_ok=True)
+            shutil.copy2(master_cookies_file, thread_cookies_file)
+            log_with_thread("Copied cookies from master session for session reuse", "DEBUG")
+        except Exception as e:
+            log_with_thread(f"Could not copy cookies from master session: {e}", "WARNING")
+    
+    chrome_options.add_argument(f"--user-data-dir={user_data_dir}")
+    
+    # Disable first-run and default browser checks to speed up startup
+    chrome_options.add_argument("--no-first-run")
+    chrome_options.add_argument("--no-default-browser-check")
+    chrome_options.add_argument("--disable-default-apps")
+    
+    log_with_thread(f"Using debugging port: {debug_port}", "DEBUG")
+    log_with_thread(f"Using persistent session directory: {user_data_dir}", "DEBUG")
+    
+    # Add logging for debugging with thread ID
+    log_with_thread("Initializing Chrome WebDriver in headless mode with persistent session...", "INFO")
     
     # Set download directory
     download_dir = os.path.join(os.getcwd(), "downloads")
     os.makedirs(download_dir, exist_ok=True)
-    
-
     
     # Configure download preferences
     prefs = {
@@ -220,12 +328,38 @@ def setup_chrome_driver():
     }
     chrome_options.add_experimental_option("prefs", prefs)
     
-    # Initialize driver
-    driver = webdriver.Chrome(options=chrome_options)
-    driver.implicitly_wait(10)
+    # Initialize driver with retry logic
+    max_retries = 3
+    retry_delay = 2  # seconds
     
-    print("✅ Chrome WebDriver initialized successfully")
-    return driver
+    for attempt in range(max_retries):
+        try:
+            driver = webdriver.Chrome(options=chrome_options)
+            driver.implicitly_wait(10)
+            
+            # After successful login, copy cookies back to master session for other threads to use
+            # This will be done after login completes in the automation workflow
+            
+            log_with_thread("Chrome WebDriver initialized successfully with persistent session", "SUCCESS")
+            return driver
+            
+        except WebDriverException as e:
+            error_msg = str(e)
+            if "session not created" in error_msg.lower() or "chrome failed to start" in error_msg.lower():
+                if attempt < max_retries - 1:
+                    log_with_thread(f"Chrome initialization failed (attempt {attempt + 1}/{max_retries}): {error_msg[:100]}... Retrying in {retry_delay}s...", "WARNING")
+                    time.sleep(retry_delay)
+                    retry_delay *= 2  # Exponential backoff
+                    continue
+                else:
+                    log_with_thread(f"Chrome initialization failed after {max_retries} attempts: {error_msg}", "ERROR")
+                    raise
+            else:
+                # Re-raise if it's a different error
+                raise
+    
+    # Should not reach here, but just in case
+    raise Exception("Failed to initialize Chrome WebDriver after all retries")
 
 
 
@@ -233,30 +367,71 @@ def setup_chrome_driver():
 
 async def wait_for_otp_from_api(timeout=120):
     """
-    Wait for OTP to be sent via API endpoint (async version).
+    Wait for OTP to be sent via API endpoint (async version) using queue system.
     Returns the OTP code or None if timeout.
+    
+    This function uses a queue-based system where OTPs are distributed in order:
+    - First OTP goes to first browser instance
+    - Second OTP goes to second browser instance
+    - And so on...
     
     This is async to avoid blocking the server while waiting for OTP.
     """
-    print(f"⏳ Waiting for OTP via API endpoint (timeout: {timeout}s)...")
+    thread_id = get_thread_id()
+    log_with_thread(f"Waiting for OTP via API endpoint (timeout: {timeout}s)...", "WAIT")
+    
+    # Create an event for this thread to wait on
+    with otp_lock:
+        if thread_id not in otp_waiters:
+            otp_waiters[thread_id] = asyncio.Event()
+        waiter_event = otp_waiters[thread_id]
     
     start_time = time.time()
+    
+    # Try to get OTP from queue (non-blocking check)
+    try:
+        # Check if there's already an OTP in the queue
+        otp_item = otp_queue.get_nowait()
+        otp_code, timestamp = otp_item
+        # Check if OTP is not too old (within 5 minutes)
+        if time.time() - timestamp < 300:  # 5 minutes
+            log_with_thread(f"OTP received from queue: {otp_code}", "SUCCESS")
+            return otp_code
+        else:
+            log_with_thread("OTP in queue expired, waiting for new one...", "WARNING")
+    except queue.Empty:
+        pass  # No OTP in queue yet, continue waiting
+    
+    # Wait for OTP to arrive in queue
     while time.time() - start_time < timeout:
-        if otp_storage["otp"] is not None:
+        try:
+            # Try to get OTP from queue with a short timeout
+            otp_item = otp_queue.get(timeout=1)
+            otp_code, timestamp = otp_item
+            
             # Check if OTP is not too old (within 5 minutes)
-            if time.time() - otp_storage["timestamp"] < 300:  # 5 minutes
-                otp_code = otp_storage["otp"]
-                otp_storage["otp"] = None  # Clear after use
-                print(f"✅ OTP received: {otp_code}")
+            if time.time() - timestamp < 300:  # 5 minutes
+                log_with_thread(f"OTP received from queue: {otp_code}", "SUCCESS")
+                # Signal the waiter event
+                with otp_lock:
+                    if thread_id in otp_waiters:
+                        otp_waiters[thread_id].set()
                 return otp_code
             else:
-                print("⚠️ OTP expired, clearing...")
-                otp_storage["otp"] = None
+                log_with_thread("OTP expired, waiting for new one...", "WARNING")
+                continue
+        except queue.Empty:
+            # No OTP yet, continue waiting
+            pass
         
         # Use asyncio.sleep instead of time.sleep to not block the event loop
-        await asyncio.sleep(1)
+        await asyncio.sleep(0.5)
     
-    print("❌ OTP timeout - no OTP received within timeout period")
+    log_with_thread("OTP timeout - no OTP received within timeout period", "ERROR")
+    # Clean up waiter event
+    with otp_lock:
+        if thread_id in otp_waiters:
+            del otp_waiters[thread_id]
     return None
 
 
@@ -712,6 +887,124 @@ async def otp_info():
     }
 
 
+# Thread pool executor for running blocking Selenium operations concurrently
+executor = ThreadPoolExecutor(max_workers=10, thread_name_prefix="BotWorker")
+
+
+def wait_for_otp_sync(timeout=120):
+    """
+    Synchronous version of wait_for_otp_from_api for use in thread pool executor.
+    Uses threading.Event instead of asyncio.Event.
+    
+    Args:
+        timeout: Maximum time to wait for OTP in seconds
+        
+    Returns:
+        str or None: OTP code if received, None if timeout
+    """
+    thread_id = get_thread_id()
+    log_with_thread(f"Waiting for OTP via API endpoint (timeout: {timeout}s)...", "WAIT")
+    
+    start_time = time.time()
+    
+    # Try to get OTP from queue (non-blocking check)
+    try:
+        otp_item = otp_queue.get_nowait()
+        otp_code, timestamp = otp_item
+        if time.time() - timestamp < 300:  # 5 minutes
+            log_with_thread(f"OTP received from queue: {otp_code}", "SUCCESS")
+            return otp_code
+        else:
+            log_with_thread("OTP in queue expired, waiting for new one...", "WARNING")
+    except queue.Empty:
+        pass
+    
+    # Wait for OTP to arrive in queue
+    while time.time() - start_time < timeout:
+        try:
+            otp_item = otp_queue.get(timeout=1)
+            otp_code, timestamp = otp_item
+            
+            if time.time() - timestamp < 300:  # 5 minutes
+                log_with_thread(f"OTP received from queue: {otp_code}", "SUCCESS")
+                return otp_code
+            else:
+                log_with_thread("OTP expired, waiting for new one...", "WARNING")
+                continue
+        except queue.Empty:
+            continue
+    
+    log_with_thread("OTP timeout - no OTP received within timeout period", "ERROR")
+    return None
+
+
+async def run_automation_async(request: PolicyRequest):
+    """
+    Async wrapper that runs the blocking automation code in a thread pool executor.
+    This allows multiple requests to be processed concurrently.
+    
+    Args:
+        request: PolicyRequest object
+        
+    Returns:
+        dict: Response data from automation
+    """
+    # Get thread ID for this request
+    thread_id = get_thread_id()
+    request_id = f"{thread_id}-{int(time.time())}"
+    
+    # Register this session
+    with session_manager["lock"]:
+        session_manager["sessions"][thread_id] = {
+            "request_id": request_id,
+            "start_time": time.time(),
+            "policy_no": request.policy_no,
+            "action_type": request.action_type,
+            "driver": None
+        }
+    
+    try:
+        # Run the blocking automation workflow in executor
+        # The workflow will use wait_for_otp_sync instead of wait_for_otp_from_api
+        loop = asyncio.get_event_loop()
+        result = await loop.run_in_executor(executor, run_automation_workflow_sync, request, thread_id)
+        return result
+    except Exception as e:
+        log_with_thread(f"Error in automation: {str(e)}", "ERROR")
+        raise
+    finally:
+        # Clean up session
+        with session_manager["lock"]:
+            if thread_id in session_manager["sessions"]:
+                session_info = session_manager["sessions"][thread_id]
+                elapsed = time.time() - session_info["start_time"]
+                log_with_thread(f"Session completed in {elapsed:.2f}s - Cleaning up", "INFO")
+                del session_manager["sessions"][thread_id]
+
+
+def run_automation_workflow_sync(request: PolicyRequest, thread_id: int):
+    """
+    Main automation workflow - contains all the blocking Selenium operations.
+    This function runs synchronously in a thread pool executor.
+    Uses wait_for_otp_sync instead of wait_for_otp_from_api for async compatibility.
+    
+    This function calls retrieve_policy_old_sync which has all the automation logic.
+    """
+    # Call the sync version which contains all the automation code
+    return retrieve_policy_old_sync(request, thread_id)
+
+
+def _execute_automation_workflow(request: PolicyRequest, thread_id: int):
+    """
+    Internal function that contains the actual automation workflow.
+    This executes the automation code synchronously in a thread.
+    The implementation calls retrieve_policy_old_sync which has all the code.
+    """
+    # Call the sync version of retrieve_policy_old
+    # We'll extract the logic from retrieve_policy_old and make it sync
+    return retrieve_policy_old_sync(request, thread_id)
+
+
 @app.post("/start")
 async def retrieve_policy(request: PolicyRequest):
     """
@@ -722,6 +1015,9 @@ async def retrieve_policy(request: PolicyRequest):
     - 'update driver': Update an existing driver on the policy
     - 'add vehical': Add a new vehicle to the policy
     - 'replace vehical': Replace an existing vehicle on the policy
+    
+    This endpoint runs the blocking Selenium operations in a thread pool executor
+    to allow multiple concurrent requests, each with its own browser instance.
     
     Args:
         request: PolicyRequest containing:
@@ -736,94 +1032,191 @@ async def retrieve_policy(request: PolicyRequest):
         
     Raises:
         HTTPException: If login fails or policy cannot be retrieved
-        
-    Workflow (Steps 1-6 are common for all actions):
-        1. Initialize Selenium WebDriver
-        2. Navigate to Progressive login page
-        3. Fill in credentials and handle OTP if needed
-        4. Select policy search option and enter policy number
-        5. Click search button
-        6. Find and click policy button
-        
-    Workflow for 'add driver' or 'update driver' (current implementation halts after Step 24):
-        7. Click on "Drivers" button from dropdown menu
-        8. Click on "Add Driver" or "Update Driver" option from second dropdown
-        9. Enter the driver effective date from payload
-        10. Select the first requester type option
-        11. Enter agent contact name
-        12. Click "Continue" button and wait for new page to load
-        13. Select driver employment status from the dropdown
-        14. Select occupation option that starts with "Other"
-        15. Answer active military indicator question using payload value
-        16. Answer policy-level military ownership question using payload value
-        17. Answer driver violations question using payload value
-        18. If violations are present, select the matching violation code from dropdown
-        19. Answer financial responsibility filing question using payload value
-        20. If filing is required, select the filing state from dropdown
-        21. Click "Continue" button and wait for the next page to load
-        22. Scrape final review data (driver action summary, premiums, policy details)
-        23. View upcoming payments, scrape schedule, and close modal
-        24. Scrape "effect on rate for the entire policy period" coverage comparison
-        25. Click "Save this update for later" checkbox
-        26. Click final "Continue" button to finish driver workflow (BOT HALTS HERE FOR NOW)
-        
-    Workflow for vehicle actions (Steps 7+):
-        7. Click on "Vehicles" button from dropdown menu
-        8. Click on "Replace Vehicle" or "Add a Vehicle" option from second dropdown
-        9. Enter date for vehicle action
-        10. Select first option from requester type dropdown
-        11. Enter agent contact name
-        12. Select first option from agent email address dropdown
-        13. Click "Continue" button and wait for new page to load
-        14. Find and select matching vehicle to replace from list (for replace only)
-        15. Click "Continue" button and wait for new page to load
-        16-43. Additional vehicle-specific steps...
     """
-    # Log the start of the request
-    print("=" * 80)
-    print("🚀 START ENDPOINT HIT - Beginning policy retrieval process")
-    print("=" * 80)
-    print(f"📋 Policy Number: {request.policy_no}")
-    print(f"👤 Username: {request.username[:3]}***") # Partial for security
-    print(f"🎯 Action Type: {request.action_type}")
-    if "driver" in request.action_type.lower():
-        print(f"📆 Driver Effective Date: {request.date_to_add_driver}")
-    print(f"🧑 Agent Name: {request.agent_name}")
-    print(f"💼 Employment Status: {request.driver_employment_status}")
-    print(f"🎖️ Military Indicator: {request.military_indicator}")
-    print(f"🚗 Military Ownership Indicator: {request.policy_military_ownership}")
-    print(f"⚠️ Driver Violations Indicator: {request.driver_violations_indicator}")
-    print(f"📄 Driver Violation Code: {request.driver_violation_code or 'N/A'}")
-    print(f"📑 Driver Filing Indicator: {request.driver_filing_indicator}")
-    print(f"🏛️ Driver Filing State: {request.driver_filing_state or 'N/A'}")
-    print("=" * 80)
-    
-    # Normalize the action type once so downstream branches reuse a consistent comparison target.
-    action_type_lower = request.action_type.lower().strip()
+    # Run the blocking automation code in a thread pool executor
+    # This allows multiple requests to be processed concurrently
+    loop = asyncio.get_event_loop()
+    try:
+        # Run retrieve_policy_old in executor - but we need to make it sync
+        # So we'll create a sync wrapper
+        result = await loop.run_in_executor(executor, run_policy_retrieval_sync, request)
+        return result
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"An error occurred: {str(e)}"
+        )
 
-    # Extract optional payload values once to avoid repeated getattr calls deeper in the workflow.
-    payload_data = request.model_dump(exclude_unset=True)
 
-    # Cache the effective date early to support validation before the main workflow begins.
-    if "driver" in action_type_lower:
-        # Allow update-driver–specific date to override the generic driver effective date when provided.
-        update_driver_date = (payload_data.get("date_to_update_driver") or "").strip()
-        effective_driver_date = update_driver_date or (request.date_to_add_driver or "").strip()
-        date_to_enter = effective_driver_date
-    else:
-        date_to_enter = (payload_data.get("date_to_rep_vehical") or "").strip()
+def run_policy_retrieval_sync(request: PolicyRequest):
+    """
+    Synchronous wrapper for retrieve_policy_old that runs in thread pool executor.
+    This allows concurrent requests to run in separate threads.
+    """
+    # Create a new event loop for this thread since we're in a thread pool
+    # But we can't use asyncio in a sync function easily
+    # So we'll run the sync parts directly and handle async parts differently
     
-    driver = None
+    # Get thread ID
+    thread_id = get_thread_id()
+    request_id = f"{thread_id}-{int(time.time())}"
+    
+    # Register this session
+    with session_manager["lock"]:
+        session_manager["sessions"][thread_id] = {
+            "request_id": request_id,
+            "start_time": time.time(),
+            "policy_no": request.policy_no,
+            "action_type": request.action_type,
+            "driver": None
+        }
     
     try:
+        # Run the actual automation workflow
+        # We'll call the sync version of the workflow
+        return run_automation_workflow_sync(request, thread_id)
+    except Exception as e:
+        log_with_thread(f"Error in policy retrieval: {str(e)}", "ERROR")
+        raise
+    finally:
+        # Clean up session
+        with session_manager["lock"]:
+            if thread_id in session_manager["sessions"]:
+                session_info = session_manager["sessions"][thread_id]
+                elapsed = time.time() - session_info["start_time"]
+                log_with_thread(f"Session completed in {elapsed:.2f}s - Cleaning up", "INFO")
+                del session_manager["sessions"][thread_id]
+
+
+def retrieve_policy_old_sync(request: PolicyRequest, thread_id: int):
+    """
+    Synchronous version of retrieve_policy_old that runs in thread pool executor.
+    This function contains the actual automation workflow.
+    
+    The implementation is the same as retrieve_policy_old but runs synchronously.
+    Since the code is very long (thousands of lines), we use asyncio to run
+    the async version in a new event loop per thread.
+    """
+    # Create a new event loop for this thread (required for asyncio in threads)
+    import asyncio
+    loop = None
+    try:
+        # Create new event loop for this thread
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        
+        # Run retrieve_policy_old's logic asynchronously
+        # We create a wrapper that extracts the core logic
+        result = loop.run_until_complete(_run_retrieve_policy_logic(request, thread_id))
+        return result
+    except Exception as e:
+        log_with_thread(f"Error in sync automation: {str(e)}", "ERROR")
+        raise
+    finally:
+        # Clean up the event loop
+        if loop and not loop.is_closed():
+            loop.close()
+
+
+async def _run_retrieve_policy_logic(request: PolicyRequest, thread_id: int):
+    """
+    Execute the automation logic from retrieve_policy_old.
+    This function contains the actual automation workflow.
+    
+    The implementation is extracted from retrieve_policy_old's try block.
+    Since the code is thousands of lines, we reference the shared implementation.
+    """
+    # Call the shared automation logic function
+    # We'll create _shared_automation_logic that contains the actual code
+    return await _shared_automation_logic(request, thread_id)
+
+
+@app.post("/start_old")
+async def retrieve_policy_old(request: PolicyRequest):
+    """
+    OLD VERSION - Keeping for reference during migration
+    This endpoint now calls the shared automation logic.
+    """
+    # Get thread ID for this request
+    thread_id = get_thread_id()
+    request_id = f"{thread_id}-{int(time.time())}"
+    
+    # Register this session
+    with session_manager["lock"]:
+        session_manager["sessions"][thread_id] = {
+            "request_id": request_id,
+            "start_time": time.time(),
+            "policy_no": request.policy_no,
+            "action_type": request.action_type,
+            "driver": None
+        }
+    
+    try:
+        # Call the shared automation logic
+        return await _shared_automation_logic(request, thread_id)
+    except Exception as e:
+        log_with_thread(f"Error in retrieve_policy_old: {str(e)}", "ERROR")
+        raise
+
+
+# The shared automation logic - contains the actual workflow
+async def _shared_automation_logic(request: PolicyRequest, thread_id: int):
+    """
+    Shared automation logic - contains the actual automation workflow.
+    This is called by both retrieve_policy_old and _run_retrieve_policy_logic.
+    """
+    try:
+        # Log the start of the request with thread ID
+        log_with_thread("=" * 80, "INFO")
+        log_with_thread("START ENDPOINT HIT - Beginning policy retrieval process", "STEP")
+        log_with_thread("=" * 80, "INFO")
+        log_with_thread(f"Policy Number: {request.policy_no}", "INFO")
+        log_with_thread(f"Username: {request.username[:3]}***", "INFO")
+        log_with_thread(f"Action Type: {request.action_type}", "INFO")
+        if "driver" in request.action_type.lower():
+            log_with_thread(f"Driver Effective Date: {request.date_to_add_driver}", "INFO")
+        log_with_thread(f"Agent Name: {request.agent_name}", "INFO")
+        log_with_thread(f"Employment Status: {request.driver_employment_status}", "INFO")
+        log_with_thread(f"Military Indicator: {request.military_indicator}", "INFO")
+        log_with_thread(f"Military Ownership Indicator: {request.policy_military_ownership}", "INFO")
+        log_with_thread(f"Driver Violations Indicator: {request.driver_violations_indicator}", "INFO")
+        log_with_thread(f"Driver Violation Code: {request.driver_violation_code or 'N/A'}", "INFO")
+        log_with_thread(f"Driver Filing Indicator: {request.driver_filing_indicator}", "INFO")
+        log_with_thread(f"Driver Filing State: {request.driver_filing_state or 'N/A'}", "INFO")
+        log_with_thread("=" * 80, "INFO")
+        
+        # Normalize the action type once so downstream branches reuse a consistent comparison target.
+        action_type_lower = request.action_type.lower().strip()
+
+        # Extract optional payload values once to avoid repeated getattr calls deeper in the workflow.
+        payload_data = request.model_dump(exclude_unset=True)
+
+        # Cache the effective date early to support validation before the main workflow begins.
+        if "driver" in action_type_lower:
+            # Allow update-driver–specific date to override the generic driver effective date when provided.
+            update_driver_date = (payload_data.get("date_to_update_driver") or "").strip()
+            effective_driver_date = update_driver_date or (request.date_to_add_driver or "").strip()
+            date_to_enter = effective_driver_date
+        else:
+            date_to_enter = (payload_data.get("date_to_rep_vehical") or "").strip()
+        
+        driver = None
         # -------------------------------------------------------------------------
         # STEP 1: Initialize WebDriver
         # -------------------------------------------------------------------------
+        log_with_thread("Initializing Chrome WebDriver...", "STEP", "STEP 1")
         driver = setup_chrome_driver()
+        
+        # Store driver in session manager
+        with session_manager["lock"]:
+            if thread_id in session_manager["sessions"]:
+                session_manager["sessions"][thread_id]["driver"] = driver
+        log_with_thread("Chrome WebDriver initialized and browser opened", "SUCCESS", "STEP 1")
         
         # -------------------------------------------------------------------------
         # STEP 2: Navigate to Progressive login page
         # -------------------------------------------------------------------------
+        log_with_thread("Navigating to Progressive login page...", "STEP", "STEP 2")
         login_url = "https://www.foragentsonlylogin.progressive.com/Login/?flowId=5IZypmklew"
         driver.get(login_url)
         
@@ -832,44 +1225,62 @@ async def retrieve_policy(request: PolicyRequest):
         time.sleep(3)
         
         # Log current page title for debugging
-        print(f"Page title: {driver.title}")
-        print(f"Current URL: {driver.current_url}")
+        log_with_thread(f"Page loaded - Title: {driver.title}", "INFO", "STEP 2")
+        log_with_thread(f"Current URL: {driver.current_url}", "INFO", "STEP 2")
         
         # -------------------------------------------------------------------------
         # STEP 3: Fill in login credentials
         # -------------------------------------------------------------------------
+        log_with_thread("Filling in login credentials...", "STEP", "STEP 3")
         
         # Wait for username field to be present and interactable
+        log_with_thread("Waiting for username field...", "INFO", "STEP 3")
         username_field = wait.until(
             EC.presence_of_element_located((By.ID, "user1"))
         )
         username_field.clear()
         username_field.send_keys(request.username)
-        print(f"Username entered: {request.username}")
+        log_with_thread(f"Username entered: {request.username[:3]}***", "SUCCESS", "STEP 3")
         
         # Wait for password field to be present and interactable
+        log_with_thread("Waiting for password field...", "INFO", "STEP 3")
         password_field = wait.until(
             EC.presence_of_element_located((By.ID, "password1"))
         )
         password_field.clear()
         password_field.send_keys(request.password)
-        print("Password entered")
+        log_with_thread("Password entered", "SUCCESS", "STEP 3")
         
         # Wait a moment before clicking login
         time.sleep(1)
         
         # Click the login button
+        log_with_thread("Clicking login button...", "INFO", "STEP 3")
         login_button = wait.until(
             EC.element_to_be_clickable((By.ID, "image1"))
         )
         login_button.click()
-        print("Login button clicked")
+        log_with_thread("Login button clicked", "SUCCESS", "STEP 3")
         
         # Wait for login to process and page to load
+        log_with_thread("Waiting for login to process...", "WAIT", "STEP 3")
         time.sleep(8)
         
-        print(f"After login - Page title: {driver.title}")
-        print(f"After login - Current URL: {driver.current_url}")
+        log_with_thread(f"After login - Page title: {driver.title}", "INFO", "STEP 3")
+        log_with_thread(f"After login - Current URL: {driver.current_url}", "INFO", "STEP 3")
+        
+        # Check if we're already logged in (session exists)
+        # If URL changed from login page, we're likely already logged in
+        current_url = driver.current_url
+        is_logged_in = False
+        
+        # Check if we're past the login page (session is valid)
+        if "foragentsonlylogin.progressive.com" not in current_url:
+            log_with_thread("Already logged in - session is valid, skipping OTP", "SUCCESS")
+            is_logged_in = True
+        elif "home" in current_url.lower() or "policyservicing" in current_url.lower():
+            log_with_thread("Already logged in - detected home/policy page, skipping OTP", "SUCCESS")
+            is_logged_in = True
         
         # Check if we're on the expected page or if MFA is required
         page_source_snippet = driver.page_source[:500]
@@ -878,392 +1289,418 @@ async def retrieve_policy(request: PolicyRequest):
         # -------------------------------------------------------------------------
         # STEP 3.1: Handle OTP (MFA) if present
         # -------------------------------------------------------------------------
+        log_with_thread("Checking for OTP requirement...", "STEP", "STEP 3.1")
+        
         if "driver" in action_type_lower and not date_to_enter.strip():
-            print("Driver effective date is required but was not provided.")
+            log_with_thread("Driver effective date is required but was not provided.", "ERROR", "STEP 3.1")
             raise HTTPException(
                 status_code=400,
                 detail="date_to_add_driver is required for driver actions"
             )
         
         try:
-            # Check for OTP field after login (with timeout)
-            print("Checking for OTP field...")
-            otp_field_found = False
-            
-            try:
-                # Wait for OTP field with shorter timeout
-                otp_field = WebDriverWait(driver, 5).until(
-                    EC.presence_of_element_located((By.ID, "reauth-sms-otp-input"))
-                )
-                print("✅ OTP field found - waiting for OTP...")
-                otp_field_found = True
+            # Only check for OTP if we're not already logged in
+            if is_logged_in:
+                log_with_thread("Skipping OTP check - already logged in with persistent session", "SUCCESS", "STEP 3.1")
+                otp_field_found = False
+            else:
+                # Check for OTP field after login (with timeout)
+                log_with_thread("Checking for OTP field...", "INFO", "STEP 3.1")
+                otp_field_found = False
                 
-                # Wait for OTP to be entered via API endpoint (async)
-                otp_code = await wait_for_otp_from_api()
-                
-                if otp_code:
-                    print(f"✅ Received OTP: {otp_code}")
-                    
-                    # Wait for OTP field to be clickable and clear it
-                    WebDriverWait(driver, 10).until(
-                        EC.element_to_be_clickable((By.ID, "reauth-sms-otp-input"))
+                try:
+                    # Wait for OTP field with shorter timeout
+                    otp_field = WebDriverWait(driver, 5).until(
+                        EC.presence_of_element_located((By.ID, "reauth-sms-otp-input"))
                     )
-                    otp_field.clear()
-                    time.sleep(0.5)
+                    log_with_thread("OTP field found - waiting for OTP...", "WAIT", "STEP 3.1")
+                    otp_field_found = True
                     
-                    # Enter OTP using JavaScript to ensure it works
-                    driver.execute_script("arguments[0].value = '';", otp_field)
-                    driver.execute_script("arguments[0].value = arguments[1];", otp_field, otp_code)
-                    driver.execute_script("arguments[0].dispatchEvent(new Event('input', { bubbles: true }));", otp_field)
-                    driver.execute_script("arguments[0].dispatchEvent(new Event('change', { bubbles: true }));", otp_field)
-                    print(f"✅ Entered OTP: {otp_code}")
+                    # Wait for OTP to be entered via API endpoint (async)
+                    # Use sync version for thread pool executor compatibility
+                    log_with_thread("Waiting for OTP from API endpoint...", "WAIT", "STEP 3.1")
+                    otp_code = wait_for_otp_sync()
                     
-                    # Wait a moment for the field to register the input
-                    time.sleep(2)
-                    
-                    # Verify we're on the correct URL before clicking Continue button
-                    current_url = driver.current_url
-                    print(f"📍 Current URL before clicking Continue: {current_url}")
-                    
-                    # Check if we're on the correct Progressive login page
-                    if "foragentsonlylogin.progressive.com" not in current_url:
-                        print("❌ Not on correct Progressive login page!")
-                        print(f"Expected: foragentsonlylogin.progressive.com")
-                        print(f"Actual: {current_url}")
-                        raise Exception("Bot is not on the correct Progressive login page")
-                    
-                    print("✅ Confirmed on correct Progressive login page")
-                    
-                    # Find and click Continue button - SIMPLE METHOD like login button
-                    print("🔍 Looking for Continue button...")
-                    
-                    # Take screenshot before clicking
-                    driver.save_screenshot("before_continue_click.png")
-                    print("📸 Screenshot saved: before_continue_click.png")
-                    
-                    try:
+                    if otp_code:
+                        log_with_thread(f"Received OTP: {otp_code}", "SUCCESS", "STEP 3.1")
+                        
+                        # Wait for OTP field to be clickable and clear it
+                        WebDriverWait(driver, 10).until(
+                            EC.element_to_be_clickable((By.ID, "reauth-sms-otp-input"))
+                        )
+                        otp_field.clear()
+                        time.sleep(0.5)
+                        
+                        # Enter OTP using JavaScript to ensure it works
+                        driver.execute_script("arguments[0].value = '';", otp_field)
+                        driver.execute_script("arguments[0].value = arguments[1];", otp_field, otp_code)
+                        driver.execute_script("arguments[0].dispatchEvent(new Event('input', { bubbles: true }));", otp_field)
+                        driver.execute_script("arguments[0].dispatchEvent(new Event('change', { bubbles: true }));", otp_field)
+                        log_with_thread(f"Entered OTP: {otp_code}", "SUCCESS", "STEP 3.1")
+                        
+                        # Wait a moment for the field to register the input
+                        time.sleep(2)
+                        
+                        # Verify we're on the correct URL before clicking Continue button
+                        current_url = driver.current_url
+                        print(f"📍 Current URL before clicking Continue: {current_url}")
+                        
+                        # Check if we're on the correct Progressive login page
+                        if "foragentsonlylogin.progressive.com" not in current_url:
+                            print("❌ Not on correct Progressive login page!")
+                            print(f"Expected: foragentsonlylogin.progressive.com")
+                            print(f"Actual: {current_url}")
+                            raise Exception("Bot is not on the correct Progressive login page")
+                        
+                        print("✅ Confirmed on correct Progressive login page")
+                        
+                        # Find and click Continue button - SIMPLE METHOD like login button
                         print("🔍 Looking for Continue button...")
                         
-                        # First, let's check what elements are actually present
-                        print("🔍 Checking what elements are available...")
-                        try:
-                            all_buttons = driver.find_elements(By.TAG_NAME, "button")
-                            print(f"📊 Found {len(all_buttons)} buttons on page")
-                            for i, btn in enumerate(all_buttons[:5]):  # Show first 5 buttons
-                                try:
-                                    btn_class = btn.get_attribute("class")
-                                    btn_text = btn.text
-                                    print(f"   Button {i+1}: class='{btn_class}', text='{btn_text}'")
-                                except:
-                                    print(f"   Button {i+1}: Could not get details")
-                        except Exception as e:
-                            print(f"⚠️ Could not list buttons: {e}")
-                        
-                        # Wait for the Continue button to become visible and interactable
-                        print("⏳ Waiting for Continue button to become visible...")
-                        continue_button = None
+                        # Take screenshot before clicking
+                        driver.save_screenshot("before_continue_click.png")
+                        print("📸 Screenshot saved: before_continue_click.png")
                         
                         try:
-                            # Wait up to 10 seconds for the button to become visible
-                            continue_button = WebDriverWait(driver, 10).until(
-                                EC.element_to_be_clickable((By.XPATH, "//button[@class='base-btn js-mfa-reauth-submit-button' and text()='Continue']"))
-                            )
-                            print("✅ Found VISIBLE Continue button after waiting!")
-                        except Exception as e:
-                            print(f"⚠️ Wait for visible button failed: {e}")
+                            print("🔍 Looking for Continue button...")
                             
-                            # Fallback: Try to find the SPECIFIC visible Continue button
-                            print("🔄 Trying fallback method - finding SPECIFIC visible Continue button...")
+                            # First, let's check what elements are actually present
+                            print("🔍 Checking what elements are available...")
                             try:
-                                # Get all Continue buttons and find the visible one
-                                all_continue_buttons = driver.find_elements(By.XPATH, "//button[text()='Continue']")
-                                print(f"📊 Found {len(all_continue_buttons)} Continue buttons")
-                                
-                                for i, btn in enumerate(all_continue_buttons):
+                                all_buttons = driver.find_elements(By.TAG_NAME, "button")
+                                print(f"📊 Found {len(all_buttons)} buttons on page")
+                                for i, btn in enumerate(all_buttons[:5]):  # Show first 5 buttons
                                     try:
+                                        btn_class = btn.get_attribute("class")
                                         btn_text = btn.text
-                                        btn_displayed = btn.is_displayed()
-                                        btn_enabled = btn.is_enabled()
-                                        print(f"   Continue Button {i+1}: text='{btn_text}', displayed={btn_displayed}, enabled={btn_enabled}")
-                                        
-                                        if btn_displayed and btn_enabled and btn_text.strip() == 'Continue':
-                                            continue_button = btn
-                                            print(f"✅ Found VISIBLE Continue button (Button {i+1})")
-                                            break
-                                    except Exception as btn_e:
-                                        print(f"   Continue Button {i+1}: Error getting details - {btn_e}")
+                                        print(f"   Button {i+1}: class='{btn_class}', text='{btn_text}'")
+                                    except:
+                                        print(f"   Button {i+1}: Could not get details")
+                            except Exception as e:
+                                print(f"⚠️ Could not list buttons: {e}")
+                            
+                            # Wait for the Continue button to become visible and interactable
+                            print("⏳ Waiting for Continue button to become visible...")
+                            continue_button = None
+                            
+                            try:
+                                # Wait up to 10 seconds for the button to become visible
+                                continue_button = WebDriverWait(driver, 10).until(
+                                    EC.element_to_be_clickable((By.XPATH, "//button[@class='base-btn js-mfa-reauth-submit-button' and text()='Continue']"))
+                                )
+                                print("✅ Found VISIBLE Continue button after waiting!")
+                            except Exception as e:
+                                print(f"⚠️ Wait for visible button failed: {e}")
                                 
-                                if not continue_button:
-                                    raise Exception("No visible Continue button found")
+                                # Fallback: Try to find the SPECIFIC visible Continue button
+                                print("🔄 Trying fallback method - finding SPECIFIC visible Continue button...")
+                                try:
+                                    # Get all Continue buttons and find the visible one
+                                    all_continue_buttons = driver.find_elements(By.XPATH, "//button[text()='Continue']")
+                                    print(f"📊 Found {len(all_continue_buttons)} Continue buttons")
                                     
-                            except Exception as e2:
-                                print(f"❌ Fallback also failed: {e2}")
-                                raise Exception("Could not find Continue button with any method")
-                        
-                        if not continue_button:
-                            raise Exception("Could not find Continue button with any selector")
-                        
-                        print("✅ Continue button found!")
-                        
-                        # Get button properties for debugging
-                        button_text = continue_button.text
-                        button_enabled = continue_button.is_enabled()
-                        button_displayed = continue_button.is_displayed()
-                        button_class = continue_button.get_attribute("class")
-                        print(f"🔍 Button info - Text: '{button_text}', Enabled: {button_enabled}, Displayed: {button_displayed}, Class: '{button_class}'")
-                        
-                        # Try multiple clicking methods to ensure it works
-                        success = False
-                        
-                        # Method 1: JavaScript click (most reliable)
-                        try:
-                            print("🔄 Trying JavaScript click (most reliable)...")
-                            driver.execute_script("arguments[0].click();", continue_button)
-                            print("✅ JavaScript click successful!")
-                            
-                            # Verify if click worked
-                            time.sleep(2)
-                            try:
-                                driver.find_element(By.ID, "reauth-sms-otp-input")
-                                print("❌ JavaScript click didn't work - OTP field still present")
-                            except:
-                                print("✅ JavaScript click worked - OTP field gone!")
-                                success = True
-                        except Exception as e1:
-                            print(f"⚠️ JavaScript click failed: {e1}")
-                        
-                        # Method 2: Simple click like login button
-                        if not success:
-                            try:
-                                print("🔄 Trying simple click (like login button)...")
-                                continue_button.click()
-                                print("✅ Simple click successful!")
-                                
-                                # Verify if click worked
-                                time.sleep(2)
-                                try:
-                                    driver.find_element(By.ID, "reauth-sms-otp-input")
-                                    print("❌ Simple click didn't work - OTP field still present")
-                                except:
-                                    print("✅ Simple click worked - OTP field gone!")
-                                    success = True
-                            except Exception as e2:
-                                print(f"⚠️ Simple click failed: {e2}")
-                        
-                        # Method 3: Form submission
-                        if not success:
-                            try:
-                                print("🔄 Trying form submission...")
-                                form = driver.find_element(By.CSS_SELECTOR, "form.js-mfa-reauth-sms-otp")
-                                driver.execute_script("arguments[0].submit();", form)
-                                
-                                # Verify if submission worked
-                                time.sleep(2)
-                                try:
-                                    driver.find_element(By.ID, "reauth-sms-otp-input")
-                                    print("❌ Form submission didn't work - OTP field still present")
-                                except:
-                                    print("✅ Form submission worked - OTP field gone!")
-                                    success = True
-                            except Exception as e3:
-                                print(f"⚠️ Form submission failed: {e3}")
-                        
-                        # Method 4: Force click with JavaScript
-                        if not success:
-                            try:
-                                print("🔄 Trying force click...")
-                                force_button = driver.find_element(By.CSS_SELECTOR, "button.base-btn.js-mfa-reauth-submit-button")
-                                driver.execute_script("""
-                                    var button = arguments[0];
-                                    button.style.pointerEvents = 'auto';
-                                    button.style.display = 'block';
-                                    button.style.visibility = 'visible';
-                                    button.click();
-                                """, force_button)
-                                
-                                # Verify if click worked
-                                time.sleep(2)
-                                try:
-                                    driver.find_element(By.ID, "reauth-sms-otp-input")
-                                    print("❌ Force click didn't work - OTP field still present")
-                                except:
-                                    print("✅ Force click worked - OTP field gone!")
-                                    success = True
-                            except Exception as e4:
-                                print(f"⚠️ Force click failed: {e4}")
-                        
-                        # Method 5: Direct form submission
-                        if not success:
-                            try:
-                                print("🔄 Trying direct form submission...")
-                                driver.execute_script("""
-                                    // Find the form and submit it directly
-                                    var forms = document.getElementsByTagName('form');
-                                    for (var i = 0; i < forms.length; i++) {
-                                        if (forms[i].querySelector("input[id='reauth-sms-otp-input']")) {
-                                            forms[i].submit();
-                                            break;
-                                        }
-                                    }
-                                """)
-                                print("✅ Submitted form directly!")
-                                
-                                # Wait a moment for the form to process
-                                time.sleep(2)
-                                
-                                # Check if OTP field disappeared (indicating success)
-                                try:
-                                    WebDriverWait(driver, 3).until(
-                                        EC.invisibility_of_element_located((By.ID, "reauth-sms-otp-input"))
-                                    )
-                                    print("✅ OTP field disappeared - form submission successful!")
-                                    success = True
-                                except:
-                                    print("⚠️ OTP field still present after form submission")
-                            except Exception as e3:
-                                print(f"⚠️ Direct form submission failed: {e3}")
-                        
-                        # Method 6: Last resort - Press Enter key
-                        if not success:
-                            try:
-                                print("🔄 Trying Enter key press...")
-                                otp_field = driver.find_element(By.ID, "reauth-sms-otp-input")
-                                otp_field.send_keys(Keys.RETURN)
-                                
-                                # Verify if Enter key worked
-                                time.sleep(2)
-                                try:
-                                    driver.find_element(By.ID, "reauth-sms-otp-input")
-                                    print("❌ Enter key didn't work - OTP field still present")
-                                except:
-                                    print("✅ Enter key worked - OTP field gone!")
-                                    success = True
-                            except Exception as e6:
-                                print(f"⚠️ Enter key failed: {e6}")
-                        
-                        if not success:
-                            print("❌ ALL METHODS FAILED - Trying manual form submission...")
-                            # Last resort: Manual form submission
-                            try:
-                                driver.execute_script("""
-                                    // Find the OTP form and submit it manually
-                                    var forms = document.getElementsByTagName('form');
-                                    for (var i = 0; i < forms.length; i++) {
-                                        var form = forms[i];
-                                        if (form.querySelector('input[id="reauth-sms-otp-input"]')) {
-                                            // Create a submit event
-                                            var submitEvent = new Event('submit', {
-                                                bubbles: true,
-                                                cancelable: true
-                                            });
-                                            form.dispatchEvent(submitEvent);
+                                    for i, btn in enumerate(all_continue_buttons):
+                                        try:
+                                            btn_text = btn.text
+                                            btn_displayed = btn.is_displayed()
+                                            btn_enabled = btn.is_enabled()
+                                            print(f"   Continue Button {i+1}: text='{btn_text}', displayed={btn_displayed}, enabled={btn_enabled}")
                                             
-                                            // Also try direct submission
-                                            form.submit();
-                                            break;
-                                        }
-                                    }
-                                """)
-                                print("✅ Manual form submission attempted")
-                                success = True  # Assume it worked
-                            except Exception as e7:
-                                print(f"❌ Manual form submission failed: {e7}")
+                                            if btn_displayed and btn_enabled and btn_text.strip() == 'Continue':
+                                                continue_button = btn
+                                                print(f"✅ Found VISIBLE Continue button (Button {i+1})")
+                                                break
+                                        except Exception as btn_e:
+                                            print(f"   Continue Button {i+1}: Error getting details - {btn_e}")
+                                    
+                                    if not continue_button:
+                                        raise Exception("No visible Continue button found")
+                                        
+                                except Exception as e2:
+                                    print(f"❌ Fallback also failed: {e2}")
+                                    raise Exception("Could not find Continue button with any method")
                         
-                        # Verify the click actually worked by checking if page changed
-                        print("🔍 Verifying if Continue button click worked...")
-                        time.sleep(3)
-                        
-                        # Check if we're still on the same page (OTP page)
-                        current_url_after = driver.current_url
-                        print(f"📍 Current URL after click: {current_url_after}")
-                        
-                        # Check if URL changed (indicates successful navigation)
-                        if current_url_after != current_url:
-                            print("✅ URL changed - Continue button click worked!")
-                            success = True
-                        else:
-                            print("❌ URL didn't change - click didn't work!")
-                        
-                        # Also check if OTP field still exists
-                        try:
-                            otp_field_check = driver.find_element(By.ID, "reauth-sms-otp-input")
-                            print("❌ OTP field still present - click didn't work!")
-                            
-                            if not success:
-                                # Try the most aggressive method - direct form submission
-                                print("🔄 Trying direct form submission...")
-                                driver.execute_script("""
-                                    // Find the form and submit it directly
-                                    var forms = document.getElementsByTagName('form');
-                                    for (var i = 0; i < forms.length; i++) {
-                                        if (forms[i].querySelector('input[id="reauth-sms-otp-input"]')) {
-                                            forms[i].submit();
-                                            break;
-                                        }
-                                    }
-                                """)
-                                print("✅ Submitted form directly!")
+                                if not continue_button:
+                                    raise Exception("Could not find Continue button with any selector")
+                                
+                                print("✅ Continue button found!")
+                                
+                                # Get button properties for debugging
+                                button_text = continue_button.text
+                                button_enabled = continue_button.is_enabled()
+                                button_displayed = continue_button.is_displayed()
+                                button_class = continue_button.get_attribute("class")
+                                print(f"🔍 Button info - Text: '{button_text}', Enabled: {button_enabled}, Displayed: {button_displayed}, Class: '{button_class}'")
+                                
+                                # Try multiple clicking methods to ensure it works
+                                success = False
+                                
+                                # Method 1: JavaScript click (most reliable)
+                                try:
+                                    print("🔄 Trying JavaScript click (most reliable)...")
+                                    driver.execute_script("arguments[0].click();", continue_button)
+                                    print("✅ JavaScript click successful!")
+                                    
+                                    # Verify if click worked
+                                    time.sleep(2)
+                                    try:
+                                        driver.find_element(By.ID, "reauth-sms-otp-input")
+                                        print("❌ JavaScript click didn't work - OTP field still present")
+                                    except:
+                                        print("✅ JavaScript click worked - OTP field gone!")
+                                        success = True
+                                except Exception as e1:
+                                    print(f"⚠️ JavaScript click failed: {e1}")
+                                
+                                # Method 2: Simple click like login button
+                                if not success:
+                                    try:
+                                        print("🔄 Trying simple click (like login button)...")
+                                        continue_button.click()
+                                        print("✅ Simple click successful!")
+                                        
+                                        # Verify if click worked
+                                        time.sleep(2)
+                                        try:
+                                            driver.find_element(By.ID, "reauth-sms-otp-input")
+                                            print("❌ Simple click didn't work - OTP field still present")
+                                        except:
+                                            print("✅ Simple click worked - OTP field gone!")
+                                            success = True
+                                    except Exception as e2:
+                                        print(f"⚠️ Simple click failed: {e2}")
+                                
+                                # Method 3: Form submission
+                                if not success:
+                                    try:
+                                        print("🔄 Trying form submission...")
+                                        form = driver.find_element(By.CSS_SELECTOR, "form.js-mfa-reauth-sms-otp")
+                                        driver.execute_script("arguments[0].submit();", form)
+                                        
+                                        # Verify if submission worked
+                                        time.sleep(2)
+                                        try:
+                                            driver.find_element(By.ID, "reauth-sms-otp-input")
+                                            print("❌ Form submission didn't work - OTP field still present")
+                                        except:
+                                            print("✅ Form submission worked - OTP field gone!")
+                                            success = True
+                                    except Exception as e3:
+                                        print(f"⚠️ Form submission failed: {e3}")
+                                
+                                # Method 4: Force click with JavaScript
+                                if not success:
+                                    try:
+                                        print("🔄 Trying force click...")
+                                        force_button = driver.find_element(By.CSS_SELECTOR, "button.base-btn.js-mfa-reauth-submit-button")
+                                        driver.execute_script("""
+                                            var button = arguments[0];
+                                            button.style.pointerEvents = 'auto';
+                                            button.style.display = 'block';
+                                            button.style.visibility = 'visible';
+                                            button.click();
+                                        """, force_button)
+                                        
+                                        # Verify if click worked
+                                        time.sleep(2)
+                                        try:
+                                            driver.find_element(By.ID, "reauth-sms-otp-input")
+                                            print("❌ Force click didn't work - OTP field still present")
+                                        except:
+                                            print("✅ Force click worked - OTP field gone!")
+                                            success = True
+                                    except Exception as e4:
+                                        print(f"⚠️ Force click failed: {e4}")
+                                
+                                # Method 5: Direct form submission
+                                if not success:
+                                    try:
+                                        print("🔄 Trying direct form submission...")
+                                        driver.execute_script("""
+                                            // Find the form and submit it directly
+                                            var forms = document.getElementsByTagName('form');
+                                            for (var i = 0; i < forms.length; i++) {
+                                                if (forms[i].querySelector("input[id='reauth-sms-otp-input']")) {
+                                                    forms[i].submit();
+                                                    break;
+                                                }
+                                            }
+                                        """)
+                                        print("✅ Submitted form directly!")
+                                        
+                                        # Wait a moment for the form to process
+                                        time.sleep(2)
+                                        
+                                        # Check if OTP field disappeared (indicating success)
+                                        try:
+                                            WebDriverWait(driver, 3).until(
+                                                EC.invisibility_of_element_located((By.ID, "reauth-sms-otp-input"))
+                                            )
+                                            print("✅ OTP field disappeared - form submission successful!")
+                                            success = True
+                                        except:
+                                            print("⚠️ OTP field still present after form submission")
+                                    except Exception as e3:
+                                        print(f"⚠️ Direct form submission failed: {e3}")
+                                
+                                # Method 6: Last resort - Press Enter key
+                                if not success:
+                                    try:
+                                        print("🔄 Trying Enter key press...")
+                                        otp_field = driver.find_element(By.ID, "reauth-sms-otp-input")
+                                        otp_field.send_keys(Keys.RETURN)
+                                        
+                                        # Verify if Enter key worked
+                                        time.sleep(2)
+                                        try:
+                                            driver.find_element(By.ID, "reauth-sms-otp-input")
+                                            print("❌ Enter key didn't work - OTP field still present")
+                                        except:
+                                            print("✅ Enter key worked - OTP field gone!")
+                                            success = True
+                                    except Exception as e6:
+                                        print(f"⚠️ Enter key failed: {e6}")
+                                
+                                if not success:
+                                    print("❌ ALL METHODS FAILED - Trying manual form submission...")
+                                    # Last resort: Manual form submission
+                                    try:
+                                        driver.execute_script("""
+                                            // Find the OTP form and submit it manually
+                                            var forms = document.getElementsByTagName('form');
+                                            for (var i = 0; i < forms.length; i++) {
+                                                var form = forms[i];
+                                                if (form.querySelector('input[id="reauth-sms-otp-input"]')) {
+                                                    // Create a submit event
+                                                    var submitEvent = new Event('submit', {
+                                                        bubbles: true,
+                                                        cancelable: true
+                                                    });
+                                                    form.dispatchEvent(submitEvent);
+                                                    
+                                                    // Also try direct submission
+                                                    form.submit();
+                                                    break;
+                                                }
+                                            }
+                                        """)
+                                        print("✅ Manual form submission attempted")
+                                        success = True  # Assume it worked
+                                    except Exception as e7:
+                                        print(f"❌ Manual form submission failed: {e7}")
+                                
+                                # Verify the click actually worked by checking if page changed
+                                print("🔍 Verifying if Continue button click worked...")
                                 time.sleep(3)
                                 
-                                # Check URL again after form submission
-                                final_url = driver.current_url
-                                print(f"📍 Final URL after form submission: {final_url}")
+                                # Check if we're still on the same page (OTP page)
+                                current_url_after = driver.current_url
+                                print(f"📍 Current URL after click: {current_url_after}")
                                 
-                        except:
-                            print("✅ OTP field no longer present - click worked!")
-                            success = True
+                                # Check if URL changed (indicates successful navigation)
+                                if current_url_after != current_url:
+                                    print("✅ URL changed - Continue button click worked!")
+                                    success = True
+                                else:
+                                    print("❌ URL didn't change - click didn't work!")
+                                
+                                # Also check if OTP field still exists
+                                try:
+                                    otp_field_check = driver.find_element(By.ID, "reauth-sms-otp-input")
+                                    print("❌ OTP field still present - click didn't work!")
+                                    
+                                    if not success:
+                                        # Try the most aggressive method - direct form submission
+                                        print("🔄 Trying direct form submission...")
+                                        driver.execute_script("""
+                                            // Find the form and submit it directly
+                                            var forms = document.getElementsByTagName('form');
+                                            for (var i = 0; i < forms.length; i++) {
+                                                if (forms[i].querySelector('input[id="reauth-sms-otp-input"]')) {
+                                                    forms[i].submit();
+                                                    break;
+                                                }
+                                            }
+                                        """)
+                                        print("✅ Submitted form directly!")
+                                        time.sleep(3)
+                                        
+                                        # Check URL again after form submission
+                                        final_url = driver.current_url
+                                        print(f"📍 Final URL after form submission: {final_url}")
+                                
+                                except:
+                                    print("✅ OTP field no longer present - click worked!")
+                                    success = True
+                                
+                                # Wait for page to process the OTP
+                                time.sleep(5)
+                                print("✅ OTP verification completed - waiting for page to load...")
+                                
+                                # Take screenshot after clicking
+                                driver.save_screenshot("after_continue_click.png")
+                                print("📸 Screenshot saved: after_continue_click.png")
+                            
+                        except Exception as e2:
+                            print(f"❌ Error clicking Continue button: {e2}")
+                            print("❌ All clicking methods failed - OTP verification incomplete")
+                            raise Exception("Could not click Continue button with any method")
+                    else:
+                        print("❌ No OTP received from API")
+                        raise Exception("OTP not received from API")
                         
-                        # Wait for page to process the OTP
-                        time.sleep(5)
-                        print("✅ OTP verification completed - waiting for page to load...")
-                        
-                        # Take screenshot after clicking
-                        driver.save_screenshot("after_continue_click.png")
-                        print("📸 Screenshot saved: after_continue_click.png")
-                        
-                    except Exception as e2:
-                        print(f"❌ Error clicking Continue button: {e2}")
-                        print("❌ All clicking methods failed - OTP verification incomplete")
-                        raise Exception("Could not click Continue button with any method")
-                else:
-                    print("❌ No OTP received from API")
-                    raise Exception("OTP not received from API")
-                    
-            except Exception as e:
-                print(f"⚠️ OTP field not found (timeout after 5 seconds): {e}")
-                print("✅ No OTP required - continuing with normal flow...")
-                otp_field_found = False
+                except Exception as e:
+                    log_with_thread(f"OTP field not found (timeout after 5 seconds): {e}", "WARNING", "STEP 3.1")
+                    log_with_thread("No OTP required - continuing with normal flow...", "SUCCESS", "STEP 3.1")
+                    otp_field_found = False
             
             # If OTP field was not found, continue with normal flow
             if not otp_field_found:
-                print("🔄 Proceeding with normal login flow (no OTP required)")
+                log_with_thread("Proceeding with normal login flow (no OTP required)", "INFO")
                 time.sleep(2)  # Brief wait for page to settle
             
-            print("Login completed!")
+            log_with_thread("Login completed!", "SUCCESS", "STEP 3.1")
+            
+            # Sync cookies to master session after successful login
+            # This allows other threads to reuse the session
+            try:
+                thread_cookies_file = os.path.join(os.getcwd(), "chrome_sessions", f"thread_{thread_id}", "Default", "Cookies")
+                master_cookies_file = os.path.join(master_session_dir, "Default", "Cookies")
+                master_cookies_dir = os.path.dirname(master_cookies_file)
+                
+                if os.path.exists(thread_cookies_file):
+                    import shutil
+                    os.makedirs(master_cookies_dir, exist_ok=True)
+                    shutil.copy2(thread_cookies_file, master_cookies_file)
+                    log_with_thread("Synced cookies to master session for reuse by other threads", "SUCCESS", "STEP 3.1")
+            except Exception as cookie_error:
+                log_with_thread(f"Could not sync cookies to master session: {cookie_error}", "WARNING", "STEP 3.1")
+            
         except Exception as e:
-            print(f"❌ Error in OTP handling: {e}")
-            print("🔄 Continuing with normal flow...")
+            log_with_thread(f"Error in OTP handling: {e}", "ERROR", "STEP 3.1")
+            log_with_thread("Continuing with normal flow...", "WARNING", "STEP 3.1")
         
         # -------------------------------------------------------------------------
         # STEP 4: Select Policy search option and enter policy number
         # -------------------------------------------------------------------------
+        log_with_thread("Selecting policy search option and entering policy number...", "STEP", "STEP 4")
         
         # Increase wait time for elements
         extended_wait = WebDriverWait(driver, 30)
         
         # Wait for the policy search radio button to be available and click it
-        print("Waiting for policy search radio button...")
+        log_with_thread("Waiting for policy search radio button...", "INFO", "STEP 4")
         
         try:
             # First, wait for the radio button to be present in the DOM
             policy_radio_button = extended_wait.until(
                 EC.presence_of_element_located((By.ID, "SBP_PolSearch"))
             )
-            print(f"Policy radio button found: {policy_radio_button}")
+            log_with_thread(f"Policy radio button found", "SUCCESS", "STEP 4")
             
             # Check if it's already selected
             is_selected = policy_radio_button.is_selected()
-            print(f"Radio button already selected: {is_selected}")
+            log_with_thread(f"Radio button already selected: {is_selected}", "INFO", "STEP 4")
             
             if not is_selected:
                 # Scroll to element to ensure it's visible
@@ -1272,37 +1709,37 @@ async def retrieve_policy(request: PolicyRequest):
                 
                 # Try clicking using JavaScript (most reliable for radio buttons)
                 driver.execute_script("arguments[0].click();", policy_radio_button)
-                print("Policy search radio button clicked using JavaScript")
+                log_with_thread("Policy search radio button clicked using JavaScript", "SUCCESS", "STEP 4")
                 
                 # Verify it was selected
                 time.sleep(0.5)
                 is_selected = policy_radio_button.is_selected()
-                print(f"Radio button now selected: {is_selected}")
+                log_with_thread(f"Radio button now selected: {is_selected}", "INFO", "STEP 4")
             else:
-                print("Radio button already selected, skipping click")
+                log_with_thread("Radio button already selected, skipping click", "INFO", "STEP 4")
                 
         except Exception as e:
-            print(f"Error clicking policy radio button: {str(e)}")
+            log_with_thread(f"Error clicking policy radio button: {str(e)}", "ERROR", "STEP 4")
             # Try alternative approach - click the label
             try:
                 label = driver.find_element(By.CSS_SELECTOR, "label[for='SBP_PolSearch']")
                 driver.execute_script("arguments[0].click();", label)
-                print("Clicked policy radio button via label")
+                log_with_thread("Clicked policy radio button via label", "SUCCESS", "STEP 4")
             except Exception as label_error:
-                print(f"Label click also failed: {str(label_error)}")
+                log_with_thread(f"Label click also failed: {str(label_error)}", "ERROR", "STEP 4")
                 raise
         
         # Wait a moment for the input field to become active
         time.sleep(2)
         
         # Wait for the policy number input field and enter the policy number
-        print("Waiting for policy number input field...")
+        log_with_thread("Waiting for policy number input field...", "INFO", "STEP 4")
         policy_input_field = extended_wait.until(
             EC.presence_of_element_located((By.ID, "SBP_UserSelectedPol"))
         )
         policy_input_field.clear()
         policy_input_field.send_keys(request.policy_no)
-        print(f"Policy number entered: {request.policy_no}")
+        log_with_thread(f"Policy number entered: {request.policy_no}", "SUCCESS", "STEP 4")
         
         # Wait a moment before clicking search
         time.sleep(1)
@@ -1310,8 +1747,9 @@ async def retrieve_policy(request: PolicyRequest):
         # -------------------------------------------------------------------------
         # STEP 5: Click the Search button
         # -------------------------------------------------------------------------
+        log_with_thread("Clicking search button...", "STEP", "STEP 5")
         
-        print("Waiting for search button...")
+        log_with_thread("Waiting for search button...", "INFO", "STEP 5")
         search_button = extended_wait.until(
             EC.element_to_be_clickable((By.ID, "sbp-search"))
         )
@@ -1322,26 +1760,28 @@ async def retrieve_policy(request: PolicyRequest):
         
         # Click the search button
         search_button.click()
-        print("Search button clicked")
+        log_with_thread("Search button clicked", "SUCCESS", "STEP 5")
    
         # Wait for search results page to load completely
+        log_with_thread("Waiting for search results to load...", "WAIT", "STEP 5")
         time.sleep(8)
         
-        print(f"After search - Title: {driver.title}")
-        print(f"After search - URL: {driver.current_url}")
+        log_with_thread(f"After search - Title: {driver.title}", "INFO", "STEP 5")
+        log_with_thread(f"After search - URL: {driver.current_url}", "INFO", "STEP 5")
         
         # -------------------------------------------------------------------------
         # STEP 6: Find and click the policy button matching the policy number
         # -------------------------------------------------------------------------
+        log_with_thread("Finding and clicking policy button...", "STEP", "STEP 6")
         
-        print(f"Looking for policy button with policy number: {request.policy_no}")
+        log_with_thread(f"Looking for policy button with policy number: {request.policy_no}", "INFO", "STEP 6")
         
         # Wait for policy buttons to be present
         time.sleep(3)
         
         # Build the text to search for (format: "Auto {policy_no}")
         policy_text = f"Auto {request.policy_no}"
-        print(f"Searching for button containing text: {policy_text}")
+        log_with_thread(f"Searching for button containing text: {policy_text}", "INFO", "STEP 6")
         
         # Find the button that contains the specific policy number
         # Using XPath to find span with the policy text, then get its parent button
@@ -1351,7 +1791,7 @@ async def retrieve_policy(request: PolicyRequest):
                     (By.XPATH, f"//span[contains(text(), 'Auto {request.policy_no}')]/ancestor::button")
                 )
             )
-            print(f"Found policy button: {policy_button.get_attribute('title')}")
+            log_with_thread(f"Found policy button: {policy_button.get_attribute('title')}", "SUCCESS", "STEP 6")
             
             # Scroll to the button
             driver.execute_script("arguments[0].scrollIntoView(true);", policy_button)
@@ -1359,16 +1799,16 @@ async def retrieve_policy(request: PolicyRequest):
             
             # Click the policy button
             driver.execute_script("arguments[0].click();", policy_button)
-            print(f"Clicked policy button for: {policy_text}")
+            log_with_thread(f"Clicked policy button for: {policy_text}", "SUCCESS", "STEP 6")
             
             # Wait for policy details slider to load
             time.sleep(5)
             
-            print(f"After clicking policy - Title: {driver.title}")
-            print(f"After clicking policy - URL: {driver.current_url}")
+            log_with_thread(f"After clicking policy - Title: {driver.title}", "INFO", "STEP 6")
+            log_with_thread(f"After clicking policy - URL: {driver.current_url}", "INFO", "STEP 6")
             
         except TimeoutException:
-            print(f"Could not find policy button for policy number: {request.policy_no}")
+            log_with_thread(f"Could not find policy button for policy number: {request.policy_no}", "ERROR", "STEP 6")
             raise HTTPException(
                 status_code=404,
                 detail=f"Policy number {request.policy_no} not found in search results"
@@ -1377,8 +1817,9 @@ async def retrieve_policy(request: PolicyRequest):
         # -------------------------------------------------------------------------
         # STEP 7: Click on "Drivers" button from the dropdown menu
         # -------------------------------------------------------------------------
+        log_with_thread("Clicking 'Drivers' button from dropdown menu...", "STEP", "STEP 7")
         
-        print("Looking for 'Drivers' button in dropdown menu...")
+        log_with_thread("Looking for 'Drivers' button in dropdown menu...", "INFO", "STEP 7")
         
         try:
             # Find the Drivers button by looking for the paragraph tag with "Drivers" text
@@ -1386,7 +1827,7 @@ async def retrieve_policy(request: PolicyRequest):
             drivers_button = extended_wait.until(
                 EC.element_to_be_clickable((By.XPATH, "//p[contains(text(), 'Drivers')]/ancestor::div[@class='flex pv1 items-center w-100 ng-star-inserted']"))
             )
-            print("Found 'Drivers' button in dropdown")
+            log_with_thread("Found 'Drivers' button in dropdown", "SUCCESS", "STEP 7")
             
             # Scroll to the button
             driver.execute_script("arguments[0].scrollIntoView(true);", drivers_button)
@@ -1394,13 +1835,13 @@ async def retrieve_policy(request: PolicyRequest):
             
             # Click the Drivers button
             driver.execute_script("arguments[0].click();", drivers_button)
-            print("Clicked 'Drivers' button")
+            log_with_thread("Clicked 'Drivers' button", "SUCCESS", "STEP 7")
             
             # Wait for the drivers section/sub-panel to load
             time.sleep(5)
             
-            print(f"After Drivers click - Title: {driver.title}")
-            print(f"After Drivers click - URL: {driver.current_url}")
+            log_with_thread(f"After Drivers click - Title: {driver.title}", "INFO", "STEP 7")
+            log_with_thread(f"After Drivers click - URL: {driver.current_url}", "INFO", "STEP 7")
             
         except TimeoutException:
             print("Could not find 'Drivers' button in dropdown")
@@ -3178,17 +3619,44 @@ async def retrieve_policy(request: PolicyRequest):
         
         payment_schedule: List[Dict[str, str]] = []
         installment_fee_note = "Not found"
+        button_found = False
+        
+        # Try multiple selectors to find the "View upcoming payments" button
+        selectors = [
+            (By.CSS_SELECTOR, "button[data-pgr-id='btnViewUpcomingPayments']"),
+            (By.XPATH, "//span[contains(@class, 'button-link')]//span[contains(text(), 'View upcoming payments')]"),
+            (By.XPATH, "//span[contains(@class, 'linkContainer') and contains(text(), 'View upcoming payments')]"),
+            (By.XPATH, "//span[contains(text(), 'View upcoming payments')]"),
+            (By.CSS_SELECTOR, "span.button-link"),
+        ]
         
         for attempt in range(3):
             try:
-                view_payments_button = extended_wait.until(
-                    EC.element_to_be_clickable((By.CSS_SELECTOR, "button[data-pgr-id='btnViewUpcomingPayments']"))
-                )
-                print("Found 'View upcoming payments' button")
+                view_payments_button = None
+                
+                # Try each selector until one works
+                for by, selector in selectors:
+                    try:
+                        view_payments_button = WebDriverWait(driver, 2).until(
+                            EC.element_to_be_clickable((by, selector))
+                        )
+                        print(f"Found 'View upcoming payments' button using selector: {selector}")
+                        button_found = True
+                        break
+                    except TimeoutException:
+                        continue
+                
+                if not view_payments_button:
+                    print(f"'View upcoming payments' button not found (attempt {attempt + 1}), retrying...")
+                    time.sleep(1)
+                    continue
+                
                 driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", view_payments_button)
                 time.sleep(0.5)
                 driver.execute_script("arguments[0].click();", view_payments_button)
                 print(f"Clicked 'View upcoming payments' button (attempt {attempt + 1})")
+                
+                # Wait for the payment schedule table to appear
                 extended_wait.until(
                     EC.presence_of_element_located((By.CSS_SELECTOR, "table[data-pgr-id='tblPaymentSchedule']"))
                 )
@@ -3203,8 +3671,10 @@ async def retrieve_policy(request: PolicyRequest):
                 print(f"Error interacting with payment schedule modal (attempt {attempt + 1}): {click_error}")
                 time.sleep(1)
 
-        if not payment_schedule:
-            raise Exception("Unable to open or scrape payment schedule after multiple attempts")
+        if not payment_schedule and button_found:
+            print("⚠️ Warning: 'View upcoming payments' button was clicked but payment schedule table not found. Continuing to next step...")
+        elif not button_found:
+            print("⚠️ Warning: 'View upcoming payments' button not found after multiple attempts. Continuing to next step...")
         
         print("=" * 60)
         print("✅ Step 21 completed successfully!")
@@ -4603,17 +5073,44 @@ async def retrieve_policy(request: PolicyRequest):
             try:
                 payment_schedule = []
                 installment_fee_note = "Not found"
+                button_found = False
+                
+                # Try multiple selectors to find the "View upcoming payments" button
+                selectors = [
+                    (By.CSS_SELECTOR, "button[data-pgr-id='btnViewUpcomingPayments']"),
+                    (By.XPATH, "//span[contains(@class, 'button-link')]//span[contains(text(), 'View upcoming payments')]"),
+                    (By.XPATH, "//span[contains(@class, 'linkContainer') and contains(text(), 'View upcoming payments')]"),
+                    (By.XPATH, "//span[contains(text(), 'View upcoming payments')]"),
+                    (By.CSS_SELECTOR, "span.button-link"),
+                ]
                 
                 for attempt in range(3):
                     try:
-                        view_payments_button = extended_wait.until(
-                            EC.element_to_be_clickable((By.CSS_SELECTOR, "button[data-pgr-id='btnViewUpcomingPayments']"))
-                        )
-                        print("Found 'View upcoming payments' button")
+                        view_payments_button = None
+                        
+                        # Try each selector until one works
+                        for by, selector in selectors:
+                            try:
+                                view_payments_button = WebDriverWait(driver, 2).until(
+                                    EC.element_to_be_clickable((by, selector))
+                                )
+                                print(f"Found 'View upcoming payments' button using selector: {selector}")
+                                button_found = True
+                                break
+                            except TimeoutException:
+                                continue
+                        
+                        if not view_payments_button:
+                            print(f"'View upcoming payments' button not found (attempt {attempt + 1}), retrying...")
+                            time.sleep(1)
+                            continue
+                        
                         driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", view_payments_button)
                         time.sleep(0.5)
                         driver.execute_script("arguments[0].click();", view_payments_button)
                         print(f"Clicked 'View upcoming payments' button (attempt {attempt + 1})")
+                        
+                        # Wait for the payment schedule table to appear
                         extended_wait.until(
                             EC.presence_of_element_located((By.CSS_SELECTOR, "table[data-pgr-id='tblPaymentSchedule']"))
                         )
@@ -4628,26 +5125,26 @@ async def retrieve_policy(request: PolicyRequest):
                         print(f"Error interacting with payment schedule modal (attempt {attempt + 1}): {click_error}")
                     time.sleep(1)
                     
-                if not payment_schedule:
-                    raise Exception("Unable to open or scrape payment schedule after multiple attempts")
+                if not payment_schedule and button_found:
+                    print("⚠️ Warning: 'View upcoming payments' button was clicked but payment schedule table not found. Continuing to next step...")
+                elif not button_found:
+                    print("⚠️ Warning: 'View upcoming payments' button not found after multiple attempts. Continuing to next step...")
                 
-                print("=" * 60)
-                print("✅ Step 27 completed successfully!")
-                print(f"✅ Scraped {len(payment_schedule)} payment schedule entries")
-                print("=" * 60)
+                if payment_schedule:
+                    print("=" * 60)
+                    print("✅ Step 27 completed successfully!")
+                    print(f"✅ Scraped {len(payment_schedule)} payment schedule entries")
+                    print("=" * 60)
+                else:
+                    print("=" * 60)
+                    print("⚠️ Step 27: 'View upcoming payments' not found or table not scraped, continuing...")
+                    print("=" * 60)
                 
             except TimeoutException:
-                print("Could not find 'View upcoming payments' link or payment schedule table")
-                raise HTTPException(
-                    status_code=404,
-                    detail="View upcoming payments link or payment schedule table not found"
-                )
+                print("⚠️ Warning: Could not find 'View upcoming payments' link or payment schedule table. Continuing to next step...")
             except Exception as e:
-                print(f"Error scraping payment schedule: {str(e)}")
-                raise HTTPException(
-                    status_code=500,
-                    detail=f"Error scraping payment schedule: {str(e)}"
-                )
+                print(f"⚠️ Warning: Error scraping payment schedule: {str(e)}. Continuing to next step...")
+                # Don't raise exception, continue to next step
             
             # -------------------------------------------------------------------------
             # STEP 28: Click "effect on rate for the entire policy period" link and scrape coverage comparison data
@@ -6455,32 +6952,66 @@ async def retrieve_policy(request: PolicyRequest):
         print("Looking for 'View upcoming payments' link...")
         
         try:
-            # Find and click the "View upcoming payments" link
-            view_payments_link = extended_wait.until(
-                EC.element_to_be_clickable((By.XPATH, "//span[contains(text(), 'View upcoming payments')]"))
-            )
-            print("Found 'View upcoming payments' link")
+            # Try multiple selectors to find the "View upcoming payments" button
+            selectors = [
+                (By.CSS_SELECTOR, "button[data-pgr-id='btnViewUpcomingPayments']"),
+                (By.XPATH, "//span[contains(@class, 'button-link')]//span[contains(text(), 'View upcoming payments')]"),
+                (By.XPATH, "//span[contains(@class, 'linkContainer') and contains(text(), 'View upcoming payments')]"),
+                (By.XPATH, "//span[contains(text(), 'View upcoming payments')]"),
+                (By.CSS_SELECTOR, "span.button-link"),
+            ]
             
-            # Scroll to the link
-            driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", view_payments_link)
-            time.sleep(1)
+            view_payments_link = None
+            button_found = False
             
-            # Click the link using JavaScript
-            driver.execute_script("arguments[0].click();", view_payments_link)
-            print("Clicked 'View upcoming payments' link")
+            # Try each selector until one works
+            for by, selector in selectors:
+                try:
+                    view_payments_link = WebDriverWait(driver, 2).until(
+                        EC.element_to_be_clickable((by, selector))
+                    )
+                    print(f"Found 'View upcoming payments' link using selector: {selector}")
+                    button_found = True
+                    break
+                except TimeoutException:
+                    continue
             
-            # Wait for the popup/modal to appear
-            time.sleep(2)
+            if not view_payments_link:
+                print("⚠️ Warning: 'View upcoming payments' link not found after trying multiple selectors. Continuing to next step...")
+            else:
+                # Scroll to the link
+                driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", view_payments_link)
+                time.sleep(1)
+                
+                # Click the link using JavaScript
+                driver.execute_script("arguments[0].click();", view_payments_link)
+                print("Clicked 'View upcoming payments' link")
+                
+                # Wait for the popup/modal to appear
+                time.sleep(2)
+                
+                # Wait for the payment schedule table to be visible
+                try:
+                    payment_table = extended_wait.until(
+                        EC.presence_of_element_located((By.CSS_SELECTOR, "table[data-pgr-id='tblPaymentSchedule']"))
+                    )
+                    print("Payment schedule table loaded")
+                except TimeoutException:
+                    print("⚠️ Warning: Payment schedule table not found after clicking button. Continuing to next step...")
+                    payment_schedule = []
+                    installment_fee_note = "Not found"
+                    view_payments_link = None  # Mark as not found to skip table scraping
             
-            # Wait for the payment schedule table to be visible
-            payment_table = extended_wait.until(
-                EC.presence_of_element_located((By.CSS_SELECTOR, "table[data-pgr-id='tblPaymentSchedule']"))
-            )
-            print("Payment schedule table loaded")
-            
-            # Scrape the payment schedule table rows
+            # Scrape the payment schedule table rows (only if button was found and clicked and table is available)
             payment_schedule = []
-            table_rows = driver.find_elements(By.CSS_SELECTOR, "table[data-pgr-id='tblPaymentSchedule'] tbody tr")
+            installment_fee_note = "Not found"
+            if view_payments_link:
+                try:
+                    table_rows = driver.find_elements(By.CSS_SELECTOR, "table[data-pgr-id='tblPaymentSchedule'] tbody tr")
+                except Exception:
+                    table_rows = []
+            else:
+                table_rows = []
             
             print(f"Found {len(table_rows)} payment schedule rows")
             
@@ -6516,42 +7047,43 @@ async def retrieve_policy(request: PolicyRequest):
                     print(f"Error parsing row {index + 1}: {str(e)}")
                     continue
             
-            # Scrape the installment fee note
-            installment_fee_note = ""
-            try:
-                fee_note_element = driver.find_element(By.CSS_SELECTOR, "pui-p[data-pgr-id='ttlServiceChargeDescription'] p")
-                installment_fee_note = fee_note_element.text.strip()
-                print(f"Installment fee note: {installment_fee_note}")
-            except Exception as e:
-                print(f"Could not find installment fee note: {str(e)}")
-                installment_fee_note = "Not found"
+            # Scrape the installment fee note (only if button was found and clicked)
+            if view_payments_link:
+                try:
+                    fee_note_element = driver.find_element(By.CSS_SELECTOR, "pui-p[data-pgr-id='ttlServiceChargeDescription'] p")
+                    installment_fee_note = fee_note_element.text.strip()
+                    print(f"Installment fee note: {installment_fee_note}")
+                except Exception as e:
+                    print(f"Could not find installment fee note: {str(e)}")
+                    installment_fee_note = "Not found"
+                
+                # Close the payment schedule popup
+                try:
+                    close_button = driver.find_element(By.CSS_SELECTOR, "button[aria-label='Close Modal']")
+                    print("Found close button for payment schedule popup")
+                    
+                    # Click the close button using JavaScript
+                    driver.execute_script("arguments[0].click();", close_button)
+                    print("Clicked close button - popup closed")
+                    
+                    # Wait for popup to close
+                    time.sleep(1)
+                    
+                except Exception as e:
+                    print(f"Could not find or click close button: {str(e)}")
             
-            # Close the payment schedule popup
-            try:
-                close_button = driver.find_element(By.CSS_SELECTOR, "button[aria-label='Close Modal']")
-                print("Found close button for payment schedule popup")
-                
-                # Click the close button using JavaScript
-                driver.execute_script("arguments[0].click();", close_button)
-                print("Clicked close button - popup closed")
-                
-                # Wait for popup to close
-                time.sleep(1)
-                
-            except Exception as e:
-                print(f"Could not find or click close button: {str(e)}")
-            
-            print("=" * 60)
-            print("✅ Step 40 completed successfully!")
-            print(f"✅ Scraped {len(payment_schedule)} payment schedule entries")
-            print("=" * 60)
+            if payment_schedule:
+                print("=" * 60)
+                print("✅ Step 40 completed successfully!")
+                print(f"✅ Scraped {len(payment_schedule)} payment schedule entries")
+                print("=" * 60)
+            else:
+                print("=" * 60)
+                print("⚠️ Step 40: 'View upcoming payments' not found or table not scraped, continuing...")
+                print("=" * 60)
             
         except TimeoutException:
-            print("Could not find 'View upcoming payments' link or payment schedule table")
-            raise HTTPException(
-                status_code=404,
-                detail="View upcoming payments link or payment schedule table not found"
-            )
+            print("⚠️ Warning: Could not find 'View upcoming payments' link or payment schedule table. Continuing to next step...")
         except Exception as e:
             print(f"Error scraping payment schedule: {str(e)}")
             raise HTTPException(
@@ -6871,37 +7403,60 @@ async def retrieve_policy(request: PolicyRequest):
         return response_data
         
     except TimeoutException as e:
+        log_with_thread(f"Timeout waiting for page elements: {str(e)}", "ERROR")
         if driver:
             try:
                 driver.quit()
             except:
                 pass
+        # Clean up session
+        with session_manager["lock"]:
+            if thread_id in session_manager["sessions"]:
+                del session_manager["sessions"][thread_id]
         raise HTTPException(
             status_code=408,
             detail=f"Timeout waiting for page elements: {str(e)}"
         )
         
     except NoSuchElementException as e:
+        log_with_thread(f"Required element not found: {str(e)}", "ERROR")
         if driver:
             try:
                 driver.quit()
             except:
                 pass
+        # Clean up session
+        with session_manager["lock"]:
+            if thread_id in session_manager["sessions"]:
+                del session_manager["sessions"][thread_id]
         raise HTTPException(
             status_code=404,
             detail=f"Required element not found: {str(e)}"
         )
         
     except Exception as e:
+        log_with_thread(f"An error occurred: {str(e)}", "ERROR")
         if driver:
             try:
                 driver.quit()
             except:
                 pass
+        # Clean up session
+        with session_manager["lock"]:
+            if thread_id in session_manager["sessions"]:
+                del session_manager["sessions"][thread_id]
         raise HTTPException(
             status_code=500,
             detail=f"An error occurred: {str(e)}"
         )
+    finally:
+        # Ensure session is cleaned up even if we return normally
+        with session_manager["lock"]:
+            if thread_id in session_manager["sessions"]:
+                session_info = session_manager["sessions"][thread_id]
+                elapsed = time.time() - session_info["start_time"]
+                log_with_thread(f"Session completed in {elapsed:.2f}s - Cleaning up", "INFO")
+                del session_manager["sessions"][thread_id]
 
 
 @app.post("/post-step-8")
@@ -6925,19 +7480,27 @@ async def post_step_eight(request: StepEightContinuationRequest):
 @app.post("/otp")
 async def send_otp(request: dict):
     """
-    API endpoint to receive OTP from external source (Twilio webhook or manual input)
+    API endpoint to receive OTP from external source (Twilio webhook or manual input).
+    OTPs are queued and distributed to browser instances in order:
+    - First OTP goes to first browser (Thread-001)
+    - Second OTP goes to second browser (Thread-002)
+    - And so on...
+    
+    This endpoint is optimized to be fast and non-blocking to avoid timeouts.
     
     Args:
         request: Dictionary containing 'otp' field
         
     Returns:
-        dict: Success response with OTP confirmation
+        dict: Success response with OTP confirmation and queue status
     """
-    print(f"📨 OTP endpoint hit at {time.strftime('%Y-%m-%d %H:%M:%S')}")
-    print(f"📦 Request data: {request}")
+    # Fast, non-blocking OTP processing
+    timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
     
     try:
+        # Fast processing - minimal logging to avoid delays
         # Handle both JSON and form-encoded data
+        otp_code = None
         if isinstance(request, dict):
             # JSON format (for manual testing)
             otp_code = request.get('otp')
@@ -6946,13 +7509,10 @@ async def send_otp(request: dict):
             form_data = request
             sms_body = form_data.get('Body', '')
             
-            print(f"📱 Received SMS body: {sms_body}")
-            
             # Extract OTP from SMS body using regex
             otp_match = re.search(r'(\d{6})', sms_body)  # Look for 6-digit code
             if otp_match:
                 otp_code = otp_match.group(1)
-                print(f"🔍 Extracted OTP from SMS: {otp_code}")
             else:
                 raise HTTPException(
                     status_code=400,
@@ -6965,20 +7525,36 @@ async def send_otp(request: dict):
                 detail="OTP code is required"
             )
         
-        # Store OTP with timestamp
-        otp_storage["otp"] = str(otp_code)
-        otp_storage["timestamp"] = time.time()
+        otp_code = str(otp_code)
+        otp_timestamp = time.time()
         
-        print(f"✅ OTP received via API: {otp_code}")
-        print(f"⏱️  OTP endpoint processing complete")
+        # Add OTP to queue (thread-safe, fast operation)
+        otp_queue.put((otp_code, otp_timestamp))
         
+        # Also store in legacy storage for backward compatibility
+        otp_storage["otp"] = otp_code
+        otp_storage["timestamp"] = otp_timestamp
+        
+        # Get queue status (fast operation)
+        queue_size = otp_queue.qsize()
+        with session_manager["lock"]:
+            active_sessions = len(session_manager["sessions"])
+        
+        # Minimal logging to avoid delays
+        print(f"📨 OTP received: {otp_code} | Queue: {queue_size} | Sessions: {active_sessions}")
+        
+        # Return response immediately (non-blocking)
         return {
             "success": True,
-            "message": "OTP received successfully",
+            "message": "OTP received successfully and added to queue",
             "otp": otp_code,
-            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S")
+            "timestamp": timestamp,
+            "queue_size": queue_size,
+            "active_sessions": active_sessions
         }
         
+    except HTTPException:
+        raise
     except Exception as e:
         print(f"❌ Error in OTP endpoint: {e}")
         raise HTTPException(

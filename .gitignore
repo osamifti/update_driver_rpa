@@ -30,6 +30,7 @@ Thumbs.db
 
 # Project specific
 downloads/
+chrome_sessions/
 *.png
 *.jpg
 *.jpeg
