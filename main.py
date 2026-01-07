@@ -6809,7 +6809,9 @@ async def _shared_automation_logic(request: PolicyRequest, thread_id: int):
         # STEP 36: Select bodily injury and property damage liability from dropdown
         # -------------------------------------------------------------------------
         
+
         print("Looking for bodily injury and property damage liability dropdown...")
+        
         print(f"Bodily injury and property damage to select: {request.bodily_injury_property_damage}")
         
         # Map bodily injury and property damage text to dropdown values
