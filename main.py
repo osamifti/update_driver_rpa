@@ -8001,6 +8001,23 @@ async def send_otp(request: dict):
         otp_code = str(otp_code)
         otp_timestamp = time.time()
         
+        # Check active sessions before adding to queue
+        with session_manager["lock"]:
+            active_sessions = len(session_manager["sessions"])
+        
+        # If no active sessions, ignore the OTP (don't add to queue)
+        if active_sessions == 0:
+            queue_size = otp_queue.qsize()
+            print(f"⚠️ OTP ignored (no active sessions): {otp_code} | Queue: {queue_size} | Sessions: {active_sessions}")
+            return {
+                "success": False,
+                "message": "OTP ignored - no active Chrome sessions running",
+                "otp": otp_code,
+                "timestamp": timestamp,
+                "queue_size": queue_size,
+                "active_sessions": active_sessions
+            }
+        
         # Add OTP to queue (thread-safe, fast operation)
         otp_queue.put((otp_code, otp_timestamp))
         
@@ -8010,8 +8027,6 @@ async def send_otp(request: dict):
         
         # Get queue status (fast operation)
         queue_size = otp_queue.qsize()
-        with session_manager["lock"]:
-            active_sessions = len(session_manager["sessions"])
         
         # Minimal logging to avoid delays
         print(f"📨 OTP received: {otp_code} | Queue: {queue_size} | Sessions: {active_sessions}")
